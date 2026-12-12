@@ -117,6 +117,7 @@ try {
     Write-Host "---"
     Write-Host "Passed: $($script:Pass), Failed: $($script:Fail)"
     if ($script:Fail -ne 0) { exit 1 }
+    exit 0
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Tmp
 }
