@@ -43,11 +43,12 @@ jobs:
 
   build-windows:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x64
             asset: checkfile-windows-x64.exe
-          - arch: arm64
+          - arch: x64_arm64
             asset: checkfile-windows-arm64.exe
     runs-on: windows-latest
     steps:
