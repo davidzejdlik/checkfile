@@ -1,0 +1,22 @@
+# Compiled binaries
+checkfile
+checkfile-arm64
+checkfile-x86_64
+checkfile.exe
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.out
+
+# Build & release directories
+build/
+dist/
+cmake-build-*/
+
+# OS metadata
+.DS_Store
+._*
+Thumbs.db
+desktop.ini

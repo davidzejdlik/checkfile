@@ -1,0 +1,2716 @@
+#if defined(_WIN32)
+#  ifndef _CRT_SECURE_NO_WARNINGS
+#    define _CRT_SECURE_NO_WARNINGS
+#  endif
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#  include <bcrypt.h>
+#  include <shellapi.h>
+#  include <winioctl.h>
+#  include <process.h>
+#  include <io.h>
+#  ifdef _MSC_VER
+#    pragma comment(lib, "bcrypt.lib")
+#    pragma comment(lib, "shell32.lib")
+#  endif
+#else
+#  if defined(__APPLE__)
+#    define _DARWIN_C_SOURCE
+#    include <CommonCrypto/CommonDigest.h>
+#  else
+#    define _POSIX_C_SOURCE 200809L
+#    include <openssl/evp.h>
+#  endif
+#  include <dirent.h>
+#  include <fcntl.h>
+#  include <pthread.h>
+#  include <stdatomic.h>
+#  include <sys/stat.h>
+#  include <unistd.h>
+#endif
+
+#include <errno.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define CHECKFILE_VERSION "1.0.0"
+#define HASH_BIN_LEN 32
+#define HASH_HEX_LEN 64
+#define READ_BUF_SIZE (1024 * 1024) /* 1 MiB per worker thread */
+#define MAX_THREADS 32
+#define BAR_WIDTH 24
+
+/* ---------------------------------------------------------------------------
+ * Cross-platform types & primitives (Windows / macOS / Linux)
+ * --------------------------------------------------------------------------- */
+#if defined(_WIN32)
+
+typedef DWORD os_err_t;
+#define OS_ERR_OK 0
+#define OS_ERR_NOT_FOUND ERROR_FILE_NOT_FOUND
+
+typedef volatile LONG64 atomic_u64_t;
+typedef volatile LONG64 atomic_sz_t;
+typedef volatile LONG   atomic_i32_t;
+
+static inline void a_u64_init(atomic_u64_t *v, uint64_t x) { *v = (LONG64)x; }
+static inline uint64_t a_u64_load(atomic_u64_t *v) { return (uint64_t)InterlockedCompareExchange64(v, 0, 0); }
+static inline void a_u64_add(atomic_u64_t *v, uint64_t d) { InterlockedAdd64(v, (LONG64)d); }
+
+static inline void a_sz_init(atomic_sz_t *v, size_t x) { *v = (LONG64)x; }
+static inline size_t a_sz_load(atomic_sz_t *v) { return (size_t)InterlockedCompareExchange64(v, 0, 0); }
+static inline size_t a_sz_fetch_add(atomic_sz_t *v, size_t d) {
+    return (size_t)(InterlockedExchangeAdd64(v, (LONG64)d));
+}
+
+static inline void a_i32_init(atomic_i32_t *v, int x) { *v = (LONG)x; }
+static inline int a_i32_load(atomic_i32_t *v) { return (int)InterlockedCompareExchange(v, 0, 0); }
+static inline bool a_i32_cas(atomic_i32_t *v, int *expected, int desired) {
+    LONG prev = InterlockedCompareExchange(v, (LONG)desired, (LONG)*expected);
+    if (prev == (LONG)*expected) return true;
+    *expected = (int)prev;
+    return false;
+}
+
+typedef HANDLE os_thread_t;
+typedef SRWLOCK os_mutex_t;
+typedef CONDITION_VARIABLE os_cond_t;
+
+#define os_mutex_init(m) InitializeSRWLock(m)
+#define os_mutex_destroy(m) ((void)(m))
+#define os_mutex_lock(m) AcquireSRWLockExclusive(m)
+#define os_mutex_unlock(m) ReleaseSRWLockExclusive(m)
+#define os_cond_init(c) InitializeConditionVariable(c)
+#define os_cond_destroy(c) ((void)(c))
+#define os_cond_signal(c) WakeConditionVariable(c)
+#define os_cond_timedwait_ms(c, m, ms) (void)SleepConditionVariableSRW((c), (m), (DWORD)(ms), 0)
+
+static bool os_is_tty(int fd) {
+    return _isatty(fd) != 0;
+}
+
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+
+static void win_init_console(void) {
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hOut && hOut != INVALID_HANDLE_VALUE) {
+        DWORD mode = 0;
+        if (GetConsoleMode(hOut, &mode)) {
+            SetConsoleMode(hOut, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+    }
+    HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
+    if (hErr && hErr != INVALID_HANDLE_VALUE) {
+        DWORD mode = 0;
+        if (GetConsoleMode(hErr, &mode)) {
+            SetConsoleMode(hErr, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+    }
+}
+
+#else /* POSIX (macOS / Linux) */
+
+typedef int os_err_t;
+#define OS_ERR_OK 0
+#define OS_ERR_NOT_FOUND ENOENT
+
+typedef atomic_uint_fast64_t atomic_u64_t;
+typedef atomic_size_t        atomic_sz_t;
+typedef atomic_int           atomic_i32_t;
+
+static inline void a_u64_init(atomic_u64_t *v, uint64_t x) { atomic_init(v, x); }
+static inline uint64_t a_u64_load(atomic_u64_t *v) { return atomic_load_explicit(v, memory_order_relaxed); }
+static inline void a_u64_add(atomic_u64_t *v, uint64_t d) { atomic_fetch_add_explicit(v, d, memory_order_relaxed); }
+
+static inline void a_sz_init(atomic_sz_t *v, size_t x) { atomic_init(v, x); }
+static inline size_t a_sz_load(atomic_sz_t *v) { return atomic_load_explicit(v, memory_order_relaxed); }
+static inline size_t a_sz_fetch_add(atomic_sz_t *v, size_t d) { return atomic_fetch_add_explicit(v, d, memory_order_relaxed); }
+
+static inline void a_i32_init(atomic_i32_t *v, int x) { atomic_init(v, x); }
+static inline int a_i32_load(atomic_i32_t *v) { return atomic_load_explicit(v, memory_order_relaxed); }
+static inline bool a_i32_cas(atomic_i32_t *v, int *expected, int desired) {
+    return atomic_compare_exchange_strong(v, expected, desired);
+}
+
+typedef pthread_t os_thread_t;
+typedef pthread_mutex_t os_mutex_t;
+typedef pthread_cond_t os_cond_t;
+
+#define os_mutex_init(m) pthread_mutex_init((m), NULL)
+#define os_mutex_destroy(m) pthread_mutex_destroy(m)
+#define os_mutex_lock(m) pthread_mutex_lock(m)
+#define os_mutex_unlock(m) pthread_mutex_unlock(m)
+#define os_cond_destroy(c) pthread_cond_destroy(c)
+#define os_cond_signal(c) pthread_cond_signal(c)
+
+static void os_cond_init(os_cond_t *c) {
+#if defined(__APPLE__)
+    pthread_cond_init(c, NULL);
+#else
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(c, &attr);
+    pthread_condattr_destroy(&attr);
+#endif
+}
+
+static void os_cond_timedwait_ms(os_cond_t *c, os_mutex_t *m, unsigned long ms) {
+#if defined(__APPLE__)
+    struct timespec rel = {
+        .tv_sec  = (time_t)(ms / 1000),
+        .tv_nsec = (long)((ms % 1000) * 1000000L)
+    };
+    pthread_cond_timedwait_relative_np(c, m, &rel);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec  += (time_t)(ms / 1000);
+    ts.tv_nsec += (long)((ms % 1000) * 1000000L);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(c, m, &ts);
+#endif
+}
+
+static bool os_is_tty(int fd) {
+    return isatty(fd) != 0;
+}
+
+#endif /* _WIN32 */
+
+/* ANSI colors (stdout and stderr detected independently) */
+static const char *C_GREEN  = "";
+static const char *C_RED    = "";
+static const char *C_YELLOW = "";
+static const char *C_BOLD   = "";
+static const char *C_DIM    = "";
+static const char *C_RESET  = "";
+
+static const char *E_CYAN   = "";
+static const char *E_BOLD   = "";
+static const char *E_DIM    = "";
+static const char *E_RESET  = "";
+
+static void init_colors(void) {
+#if defined(_WIN32)
+    win_init_console();
+    int out_fd = _fileno(stdout);
+    int err_fd = _fileno(stderr);
+#else
+    int out_fd = STDOUT_FILENO;
+    int err_fd = STDERR_FILENO;
+#endif
+    const char *no_color = getenv("NO_COLOR");
+    bool allow = (!no_color || no_color[0] == '\0');
+    if (allow && os_is_tty(out_fd)) {
+        C_GREEN  = "\033[0;32m";
+        C_RED    = "\033[0;31m";
+        C_YELLOW = "\033[0;33m";
+        C_BOLD   = "\033[1m";
+        C_DIM    = "\033[2m";
+        C_RESET  = "\033[0m";
+    }
+    if (allow && os_is_tty(err_fd)) {
+        E_CYAN  = "\033[0;36m";
+        E_BOLD  = "\033[1m";
+        E_DIM   = "\033[2m";
+        E_RESET = "\033[0m";
+    }
+}
+
+static void usage(FILE *out) {
+    fprintf(out,
+        "Usage:\n"
+        "  checkfile [options] <source> <copy>        Compare SHA-256 checksums of two files or two folders\n"
+        "  checkfile [options] <source> <directory>   If <source> is a file, compare with <directory>/<filename>\n"
+        "  checkfile [options] <source> <sha256>      Compare a file or folder against a 64-char SHA-256 hash\n"
+        "  checkfile -g [options] <path> [path ...]   Generate .sha256 checksum file(s) in the target directory\n"
+        "  checkfile -c [options] <file.sha256>       Verify file(s) listed in a .sha256 checksum file\n"
+        "\n"
+        "Options:\n"
+        "  -g, --generate          Generate <file>.sha256 (or <folder>/checksums.sha256)\n"
+        "  -c, --check             Verify checksums from a .sha256 file\n"
+        "  -a, --all               Include OS metadata junk files (.DS_Store, ._*, Thumbs.db, etc.)\n"
+        "  -f, --full              Always hash every file even when sizes/entries differ\n"
+        "  -j, --jobs <N>          Number of parallel hashing threads (default: CPU count)\n"
+        "  -q, --quiet             Disable live progress bar\n"
+        "  -V, --version           Show version\n"
+        "  -h, --help              Show this help message\n"
+        "\n"
+        "Exit codes:\n"
+        "  0  Checksums match (or generated successfully)\n"
+        "  1  Checksums do not match\n"
+        "  2  Invalid usage or unreadable file/folder\n"
+    );
+}
+
+static void *xmalloc(size_t n) {
+    void *p = malloc(n ? n : 1);
+    if (!p) {
+        fprintf(stderr, "%sError:%s Out of memory\n", C_RED, C_RESET);
+        exit(2);
+    }
+    return p;
+}
+
+static void *xrealloc(void *ptr, size_t n) {
+    void *p = realloc(ptr, n ? n : 1);
+    if (!p) {
+        fprintf(stderr, "%sError:%s Out of memory\n", C_RED, C_RESET);
+        exit(2);
+    }
+    return p;
+}
+
+static char *xstrdup(const char *s) {
+    size_t len = strlen(s) + 1;
+    char *copy = xmalloc(len);
+    memcpy(copy, s, len);
+    return copy;
+}
+
+static const char *os_strerror_buf(os_err_t err, char *buf, size_t sz) {
+#if defined(_WIN32)
+    DWORD len = FormatMessageA(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+        buf, (DWORD)sz, NULL);
+    if (len == 0) {
+        snprintf(buf, sz, "Windows error %lu", (unsigned long)err);
+        return buf;
+    }
+    while (len > 0 && (buf[len - 1] == '\r' || buf[len - 1] == '\n' || buf[len - 1] == ' ')) {
+        buf[--len] = '\0';
+    }
+    return buf;
+#else
+    (void)buf;
+    (void)sz;
+    return strerror(err);
+#endif
+}
+
+static double now_sec(void) {
+#if defined(_WIN32)
+    static LARGE_INTEGER freq = {0};
+    if (freq.QuadPart == 0) {
+        QueryPerformanceFrequency(&freq);
+    }
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
+
+/* ---------------------------------------------------------------------------
+ * Hardware-accelerated SHA-256 abstraction
+ * --------------------------------------------------------------------------- */
+#if defined(_WIN32)
+
+static BCRYPT_ALG_HANDLE g_bcrypt_alg = NULL;
+static DWORD g_bcrypt_obj_len = 0;
+
+static void sha256_global_init(void) {
+    if (g_bcrypt_alg) return;
+    NTSTATUS st = BCryptOpenAlgorithmProvider(
+        &g_bcrypt_alg, BCRYPT_SHA256_ALGORITHM, NULL, BCRYPT_HASH_REUSABLE_FLAG);
+    if (st < 0) {
+        fprintf(stderr, "%sError:%s Failed to initialize Windows CNG SHA-256 (0x%08lx)\n",
+                C_RED, C_RESET, (unsigned long)st);
+        exit(2);
+    }
+    DWORD cb = 0;
+    st = BCryptGetProperty(g_bcrypt_alg, BCRYPT_OBJECT_LENGTH,
+                           (PUCHAR)&g_bcrypt_obj_len, sizeof(g_bcrypt_obj_len), &cb, 0);
+    if (st < 0 || g_bcrypt_obj_len == 0) {
+        fprintf(stderr, "%sError:%s Failed to query CNG hash object size\n", C_RED, C_RESET);
+        exit(2);
+    }
+}
+
+typedef struct {
+    BCRYPT_HASH_HANDLE handle;
+    PUCHAR obj;
+} Sha256Ctx;
+
+static void sha256_ctx_create(Sha256Ctx *ctx) {
+    sha256_global_init();
+    ctx->obj = (PUCHAR)xmalloc(g_bcrypt_obj_len);
+    NTSTATUS st = BCryptCreateHash(
+        g_bcrypt_alg, &ctx->handle, ctx->obj, g_bcrypt_obj_len, NULL, 0, BCRYPT_HASH_REUSABLE_FLAG);
+    if (st < 0) {
+        fprintf(stderr, "%sError:%s BCryptCreateHash failed (0x%08lx)\n",
+                C_RED, C_RESET, (unsigned long)st);
+        exit(2);
+    }
+}
+
+static void sha256_ctx_destroy(Sha256Ctx *ctx) {
+    if (ctx->handle) {
+        BCryptDestroyHash(ctx->handle);
+        ctx->handle = NULL;
+    }
+    free(ctx->obj);
+    ctx->obj = NULL;
+}
+
+static void sha256_ctx_reset(Sha256Ctx *ctx) {
+    /* Reusable CNG handles reset automatically upon BCryptFinishHash */
+    (void)ctx;
+}
+
+static void sha256_ctx_update(Sha256Ctx *ctx, const void *data, size_t len) {
+    if (len == 0) return;
+    const uint8_t *p = (const uint8_t *)data;
+    while (len > 0) {
+        ULONG chunk = (len > 0x7fffffffU) ? 0x7fffffffU : (ULONG)len;
+        BCryptHashData(ctx->handle, (PUCHAR)p, chunk, 0);
+        p += chunk;
+        len -= chunk;
+    }
+}
+
+static void sha256_ctx_final(Sha256Ctx *ctx, uint8_t out[HASH_BIN_LEN]) {
+    BCryptFinishHash(ctx->handle, out, HASH_BIN_LEN, 0);
+}
+
+#elif defined(__APPLE__)
+
+static void sha256_global_init(void) {}
+
+typedef struct {
+    CC_SHA256_CTX cc;
+} Sha256Ctx;
+
+static void sha256_ctx_create(Sha256Ctx *ctx) {
+    CC_SHA256_Init(&ctx->cc);
+}
+
+static void sha256_ctx_destroy(Sha256Ctx *ctx) {
+    (void)ctx;
+}
+
+static void sha256_ctx_reset(Sha256Ctx *ctx) {
+    CC_SHA256_Init(&ctx->cc);
+}
+
+static void sha256_ctx_update(Sha256Ctx *ctx, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    while (len > 0) {
+        CC_LONG chunk = (len > 0x40000000U) ? 0x40000000U : (CC_LONG)len;
+        CC_SHA256_Update(&ctx->cc, p, chunk);
+        p += chunk;
+        len -= chunk;
+    }
+}
+
+static void sha256_ctx_final(Sha256Ctx *ctx, uint8_t out[HASH_BIN_LEN]) {
+    CC_SHA256_Final(out, &ctx->cc);
+}
+
+#else /* Linux / OpenSSL */
+
+static void sha256_global_init(void) {}
+
+typedef struct {
+    EVP_MD_CTX *evp;
+    const EVP_MD *md;
+} Sha256Ctx;
+
+static void sha256_ctx_create(Sha256Ctx *ctx) {
+    ctx->evp = EVP_MD_CTX_new();
+    ctx->md = EVP_sha256();
+    if (!ctx->evp || !ctx->md) {
+        fprintf(stderr, "%sError:%s Failed to initialize OpenSSL SHA-256\n", C_RED, C_RESET);
+        exit(2);
+    }
+    EVP_DigestInit_ex(ctx->evp, ctx->md, NULL);
+}
+
+static void sha256_ctx_destroy(Sha256Ctx *ctx) {
+    if (ctx->evp) {
+        EVP_MD_CTX_free(ctx->evp);
+        ctx->evp = NULL;
+    }
+}
+
+static void sha256_ctx_reset(Sha256Ctx *ctx) {
+    EVP_DigestInit_ex(ctx->evp, ctx->md, NULL);
+}
+
+static void sha256_ctx_update(Sha256Ctx *ctx, const void *data, size_t len) {
+    if (len > 0) {
+        EVP_DigestUpdate(ctx->evp, data, len);
+    }
+}
+
+static void sha256_ctx_final(Sha256Ctx *ctx, uint8_t out[HASH_BIN_LEN]) {
+    unsigned int out_len = 0;
+    EVP_DigestFinal_ex(ctx->evp, out, &out_len);
+}
+
+#endif
+
+static void sha256_oneshot(const void *data, size_t len, uint8_t out[HASH_BIN_LEN]) {
+    Sha256Ctx ctx;
+    sha256_ctx_create(&ctx);
+    sha256_ctx_update(&ctx, data, len);
+    sha256_ctx_final(&ctx, out);
+    sha256_ctx_destroy(&ctx);
+}
+
+/* ---------------------------------------------------------------------------
+ * Formatting & path helpers
+ * --------------------------------------------------------------------------- */
+static void bytes_to_hex(const uint8_t bin[HASH_BIN_LEN], char hex[HASH_HEX_LEN + 1]) {
+    static const char lut[] = "0123456789abcdef";
+    for (int i = 0; i < HASH_BIN_LEN; i++) {
+        hex[i * 2]     = lut[(bin[i] >> 4) & 0x0f];
+        hex[i * 2 + 1] = lut[bin[i] & 0x0f];
+    }
+    hex[HASH_HEX_LEN] = '\0';
+}
+
+static bool is_sha256_hex(const char *s) {
+    if (strlen(s) != HASH_HEX_LEN) return false;
+    for (int i = 0; i < HASH_HEX_LEN; i++) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = (c >= '0' && c <= '9') ||
+                  (c >= 'a' && c <= 'f') ||
+                  (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static void lowercase_hex(const char *src, char dst[HASH_HEX_LEN + 1]) {
+    for (int i = 0; i < HASH_HEX_LEN; i++) {
+        char c = src[i];
+        if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+        dst[i] = c;
+    }
+    dst[HASH_HEX_LEN] = '\0';
+}
+
+static bool hex_to_bytes(const char *hex, uint8_t out[HASH_BIN_LEN]) {
+    for (int i = 0; i < HASH_BIN_LEN; i++) {
+        int hi = -1, lo = -1;
+        char c1 = hex[i * 2], c2 = hex[i * 2 + 1];
+        if (c1 >= '0' && c1 <= '9') hi = c1 - '0';
+        else if (c1 >= 'a' && c1 <= 'f') hi = c1 - 'a' + 10;
+        else if (c1 >= 'A' && c1 <= 'F') hi = c1 - 'A' + 10;
+        if (c2 >= '0' && c2 <= '9') lo = c2 - '0';
+        else if (c2 >= 'a' && c2 <= 'f') lo = c2 - 'a' + 10;
+        else if (c2 >= 'A' && c2 <= 'F') lo = c2 - 'A' + 10;
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+static void format_size(uint64_t bytes, char *buf, size_t buf_sz) {
+    const char *units[] = {"B", "KB", "MB", "GB", "TB"};
+    double val = (double)bytes;
+    int u = 0;
+    while (val >= 1024.0 && u < 4) {
+        val /= 1024.0;
+        u++;
+    }
+    if (u == 0) {
+        snprintf(buf, buf_sz, "%llu B", (unsigned long long)bytes);
+    } else {
+        snprintf(buf, buf_sz, "%.2f %s", val, units[u]);
+    }
+}
+
+static void format_speed(double bytes_per_sec, char *buf, size_t buf_sz) {
+    const char *units[] = {"B/s", "KB/s", "MB/s", "GB/s", "TB/s"};
+    double val = bytes_per_sec;
+    int u = 0;
+    while (val >= 1024.0 && u < 4) {
+        val /= 1024.0;
+        u++;
+    }
+    if (u == 0) {
+        snprintf(buf, buf_sz, "%.0f B/s", val);
+    } else {
+        snprintf(buf, buf_sz, "%.2f %s", val, units[u]);
+    }
+}
+
+static void format_duration(double sec, char *buf, size_t buf_sz) {
+    if (sec < 0.001) {
+        snprintf(buf, buf_sz, "<1 ms");
+    } else if (sec < 0.1) {
+        snprintf(buf, buf_sz, "%.0f ms", sec * 1000.0);
+    } else if (sec < 60.0) {
+        snprintf(buf, buf_sz, "%.2fs", sec);
+    } else {
+        unsigned long total = (unsigned long)(sec + 0.5);
+        unsigned long mins = total / 60;
+        unsigned long rem = total % 60;
+        if (mins < 60) {
+            snprintf(buf, buf_sz, "%lum %02lus", mins, rem);
+        } else {
+            unsigned long hrs = mins / 60;
+            mins %= 60;
+            snprintf(buf, buf_sz, "%luh %02lum %02lus", hrs, mins, rem);
+        }
+    }
+}
+
+static void format_stats(uint64_t bytes, double elapsed, char *buf, size_t buf_sz) {
+    char sz[32], dur[32], spd[32];
+    format_size(bytes, sz, sizeof(sz));
+    format_duration(elapsed, dur, sizeof(dur));
+    if (bytes > 0 && elapsed >= 0.0001) {
+        format_speed((double)bytes / elapsed, spd, sizeof(spd));
+        snprintf(buf, buf_sz, "%s in %s · %s", sz, dur, spd);
+    } else {
+        snprintf(buf, buf_sz, "%s in %s", sz, dur);
+    }
+}
+
+static bool is_sep(char c) {
+#if defined(_WIN32)
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+static const char *path_basename(const char *path) {
+    size_t len = strlen(path);
+    while (len > 1 && is_sep(path[len - 1])) len--;
+    const char *p = path + len;
+    while (p > path && !is_sep(*(p - 1))) p--;
+    return p;
+}
+
+static char *path_dirname(const char *path) {
+    size_t len = strlen(path);
+    while (len > 1 && is_sep(path[len - 1])) len--;
+    while (len > 0 && !is_sep(path[len - 1])) len--;
+    if (len == 0) return xstrdup(".");
+    while (len > 1 && is_sep(path[len - 1])) len--;
+#if defined(_WIN32)
+    if (len == 2 && path[1] == ':') {
+        char *out = xmalloc(4);
+        out[0] = path[0];
+        out[1] = ':';
+        out[2] = '\\';
+        out[3] = '\0';
+        return out;
+    }
+#endif
+    char *out = xmalloc(len + 1);
+    memcpy(out, path, len);
+    out[len] = '\0';
+    return out;
+}
+
+static char *join_path(const char *dir, const char *name) {
+    size_t dlen = strlen(dir);
+    while (dlen > 1 && is_sep(dir[dlen - 1])) {
+#if defined(_WIN32)
+        if (dlen == 3 && dir[1] == ':') break;
+#endif
+        dlen--;
+    }
+    size_t nlen = strlen(name);
+    bool need_slash = (dlen > 0 && !is_sep(dir[dlen - 1]));
+    char *out = xmalloc(dlen + (need_slash ? 1 : 0) + nlen + 1);
+    memcpy(out, dir, dlen);
+    size_t pos = dlen;
+    if (need_slash) out[pos++] = '/';
+    memcpy(out + pos, name, nlen);
+    out[pos + nlen] = '\0';
+    return out;
+}
+
+/* ---------------------------------------------------------------------------
+ * Windows UTF-8 / UTF-16 & long-path helpers
+ * --------------------------------------------------------------------------- */
+#if defined(_WIN32)
+
+static wchar_t *utf8_to_wide(const char *s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (n <= 0) return xmalloc(sizeof(wchar_t));
+    wchar_t *w = xmalloc((size_t)n * sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
+    return w;
+}
+
+static char *wide_to_utf8(const wchar_t *w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (n <= 0) return xstrdup("");
+    char *s = xmalloc((size_t)n);
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL);
+    return s;
+}
+
+static wchar_t *win_open_path(const char *utf8_path) {
+    wchar_t *w = utf8_to_wide(utf8_path);
+    size_t wlen = wcslen(w);
+    if (wlen < 240 || wcsncmp(w, L"\\\\?\\", 4) == 0 || wcsncmp(w, L"\\\\.\\", 4) == 0) {
+        return w;
+    }
+    DWORD req = GetFullPathNameW(w, 0, NULL, NULL);
+    if (req == 0) return w;
+    wchar_t *full = xmalloc((size_t)req * sizeof(wchar_t));
+    DWORD got = GetFullPathNameW(w, req, full, NULL);
+    free(w);
+    if (got == 0 || got >= req) {
+        free(full);
+        return utf8_to_wide(utf8_path);
+    }
+    if (wcsncmp(full, L"\\\\?\\", 4) == 0) {
+        return full;
+    }
+    if (full[0] == L'\\' && full[1] == L'\\') {
+        size_t flen = wcslen(full);
+        wchar_t *unc = xmalloc((flen + 7) * sizeof(wchar_t));
+        wcscpy(unc, L"\\\\?\\UNC\\");
+        wcscat(unc, full + 2);
+        free(full);
+        return unc;
+    }
+    size_t flen = wcslen(full);
+    wchar_t *lp = xmalloc((flen + 5) * sizeof(wchar_t));
+    wcscpy(lp, L"\\\\?\\");
+    wcscat(lp, full);
+    free(full);
+    return lp;
+}
+
+static FILE *utf8_fopen(const char *path, const char *mode) {
+    wchar_t *wp = win_open_path(path);
+    wchar_t *wm = utf8_to_wide(mode);
+    FILE *fp = _wfopen(wp, wm);
+    free(wp);
+    free(wm);
+    return fp;
+}
+
+#ifndef IO_REPARSE_TAG_SYMLINK
+#define IO_REPARSE_TAG_SYMLINK 0xA000000CL
+#endif
+
+typedef struct {
+    ULONG  ReparseTag;
+    USHORT ReparseDataLength;
+    USHORT Reserved;
+    union {
+        struct {
+            USHORT SubstituteNameOffset;
+            USHORT SubstituteNameLength;
+            USHORT PrintNameOffset;
+            USHORT PrintNameLength;
+            ULONG  Flags;
+            WCHAR  PathBuffer[1];
+        } SymbolicLinkReparseBuffer;
+        struct {
+            UCHAR DataBuffer[1];
+        } GenericReparseBuffer;
+    };
+} CheckfileReparseBuffer;
+
+static char *win_read_symlink_utf8(const char *fullpath, os_err_t *out_err) {
+    wchar_t *wpath = win_open_path(fullpath);
+    HANDLE h = CreateFileW(
+        wpath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        *out_err = GetLastError();
+        return NULL;
+    }
+    BYTE buf[MAXIMUM_REPARSE_DATA_LENGTH];
+    DWORD bytes = 0;
+    BOOL ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, buf, sizeof(buf), &bytes, NULL);
+    DWORD gle = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        *out_err = gle;
+        return NULL;
+    }
+    CheckfileReparseBuffer *rb = (CheckfileReparseBuffer *)buf;
+    USHORT off = rb->SymbolicLinkReparseBuffer.PrintNameLength
+        ? rb->SymbolicLinkReparseBuffer.PrintNameOffset
+        : rb->SymbolicLinkReparseBuffer.SubstituteNameOffset;
+    USHORT len = rb->SymbolicLinkReparseBuffer.PrintNameLength
+        ? rb->SymbolicLinkReparseBuffer.PrintNameLength
+        : rb->SymbolicLinkReparseBuffer.SubstituteNameLength;
+    size_t wchar_cnt = len / sizeof(WCHAR);
+    WCHAR *tmp = xmalloc((wchar_cnt + 1) * sizeof(WCHAR));
+    memcpy(tmp, (BYTE *)rb->SymbolicLinkReparseBuffer.PathBuffer + off, wchar_cnt * sizeof(WCHAR));
+    tmp[wchar_cnt] = L'\0';
+    const WCHAR *src = tmp;
+    if (wcsncmp(src, L"\\??\\", 4) == 0) src += 4;
+    char *u8 = wide_to_utf8(src);
+    free(tmp);
+    for (char *p = u8; *p; p++) {
+        if (*p == '\\') *p = '/';
+    }
+    *out_err = OS_ERR_OK;
+    return u8;
+}
+
+#else
+
+static FILE *utf8_fopen(const char *path, const char *mode) {
+    return fopen(path, mode);
+}
+
+#endif
+
+typedef struct {
+    bool exists;
+    bool is_dir;
+    bool is_reg;
+    uint64_t size;
+    uint64_t dev;
+    uint64_t ino;
+    os_err_t err;
+} PathStat;
+
+static bool query_path_stat(const char *path, PathStat *out) {
+    memset(out, 0, sizeof(*out));
+#if defined(_WIN32)
+    wchar_t *wpath = win_open_path(path);
+    DWORD attrs = GetFileAttributesW(wpath);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        out->err = GetLastError();
+        free(wpath);
+        return false;
+    }
+    out->exists = true;
+    out->is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out->is_reg = !out->is_dir;
+
+    HANDLE h = CreateFileW(
+        wpath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wpath);
+    if (h != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION info;
+        if (GetFileInformationByHandle(h, &info)) {
+            out->size = ((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow;
+            out->dev  = (uint64_t)info.dwVolumeSerialNumber;
+            out->ino  = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+        }
+        CloseHandle(h);
+    }
+    return true;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        out->err = errno;
+        return false;
+    }
+    out->exists = true;
+    out->is_dir = S_ISDIR(st.st_mode);
+    out->is_reg = S_ISREG(st.st_mode);
+    out->size = (uint64_t)st.st_size;
+    out->dev  = (uint64_t)st.st_dev;
+    out->ino  = (uint64_t)st.st_ino;
+    return true;
+#endif
+}
+
+static bool is_not_found_err(os_err_t err) {
+#if defined(_WIN32)
+    return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+#else
+    return err == ENOENT;
+#endif
+}
+
+static bool same_identity(const PathStat *a, const PathStat *b) {
+#if defined(_WIN32)
+    return a->ino != 0 && a->dev == b->dev && a->ino == b->ino;
+#else
+    return a->dev == b->dev && a->ino == b->ino;
+#endif
+}
+
+/* ---------------------------------------------------------------------------
+ * Live progress bar & throughput monitor (renders to stderr when TTY)
+ * --------------------------------------------------------------------------- */
+typedef struct {
+    atomic_u64_t bytes_done;
+    atomic_sz_t files_done;
+    uint64_t total_bytes;
+    size_t total_files;
+    bool show_files;
+    bool show_bar;
+    bool active;
+    bool bar_drawn;
+    double start_time;
+    double elapsed;
+
+    os_thread_t thread;
+    os_mutex_t mu;
+    os_cond_t cv;
+    bool stop_flag;
+} Progress;
+
+static void render_progress_frame(Progress *p, double speed_bps) {
+    uint64_t done = a_u64_load(&p->bytes_done);
+    size_t fdone = a_sz_load(&p->files_done);
+    if (done > p->total_bytes && p->total_bytes > 0) done = p->total_bytes;
+
+    double frac = 0.0;
+    if (p->total_bytes > 0) {
+        frac = (double)done / (double)p->total_bytes;
+    } else if (p->total_files > 0) {
+        frac = (double)fdone / (double)p->total_files;
+    }
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+
+    int filled = (int)(frac * BAR_WIDTH + 0.5);
+    if (filled > BAR_WIDTH) filled = BAR_WIDTH;
+
+    char bar_filled[BAR_WIDTH * 4 + 1];
+    char bar_empty[BAR_WIDTH * 4 + 1];
+    size_t fp = 0, ep = 0;
+    for (int i = 0; i < filled; i++) {
+        memcpy(bar_filled + fp, "\xe2\x96\x88", 3); /* █ */
+        fp += 3;
+    }
+    bar_filled[fp] = '\0';
+    for (int i = filled; i < BAR_WIDTH; i++) {
+        memcpy(bar_empty + ep, "\xe2\x96\x91", 3); /* ░ */
+        ep += 3;
+    }
+    bar_empty[ep] = '\0';
+
+    char done_s[32], tot_s[32], spd_s[32];
+    format_size(done, done_s, sizeof(done_s));
+    format_size(p->total_bytes, tot_s, sizeof(tot_s));
+    format_speed(speed_bps, spd_s, sizeof(spd_s));
+
+    char eta_s[48] = "";
+    if (speed_bps > 1.0 && p->total_bytes > done) {
+        double rem_sec = (double)(p->total_bytes - done) / speed_bps;
+        char d[32];
+        format_duration(rem_sec, d, sizeof(d));
+        snprintf(eta_s, sizeof(eta_s), " · ETA %s", d);
+    }
+
+    if (p->show_files && p->total_files > 2) {
+        fprintf(stderr, "\r\033[K%s%s%s%s%s %s%3.0f%%%s · %s / %s · %s%s%s · %s%zu/%zu files%s%s",
+                E_CYAN, bar_filled, E_RESET, E_DIM, bar_empty,
+                E_BOLD, frac * 100.0, E_RESET,
+                done_s, tot_s,
+                E_BOLD, spd_s, E_RESET,
+                E_DIM, fdone, p->total_files, eta_s, E_RESET);
+    } else {
+        fprintf(stderr, "\r\033[K%s%s%s%s%s %s%3.0f%%%s · %s / %s · %s%s%s%s%s%s",
+                E_CYAN, bar_filled, E_RESET, E_DIM, bar_empty,
+                E_BOLD, frac * 100.0, E_RESET,
+                done_s, tot_s,
+                E_BOLD, spd_s, E_RESET,
+                E_DIM, eta_s, E_RESET);
+    }
+    fflush(stderr);
+    p->bar_drawn = true;
+}
+
+static void progress_loop(Progress *p) {
+    double prev_t = p->start_time;
+    uint64_t prev_b = 0;
+    double ema_speed = 0.0;
+    bool have_ema = false;
+
+    os_mutex_lock(&p->mu);
+    if (!p->stop_flag) {
+        os_cond_timedwait_ms(&p->cv, &p->mu, 60);
+    }
+
+    while (!p->stop_flag) {
+        os_mutex_unlock(&p->mu);
+
+        double now = now_sec();
+        uint64_t cur_b = a_u64_load(&p->bytes_done);
+        double dt = now - prev_t;
+        double total_dt = now - p->start_time;
+        double disp_speed = (total_dt > 0.0001) ? ((double)cur_b / total_dt) : 0.0;
+
+        if (dt >= 0.15) {
+            double inst = (double)(cur_b - prev_b) / dt;
+            if (!have_ema) {
+                ema_speed = disp_speed;
+                have_ema = true;
+            } else {
+                ema_speed = 0.35 * inst + 0.65 * ema_speed;
+            }
+            prev_t = now;
+            prev_b = cur_b;
+        }
+        if (have_ema) disp_speed = ema_speed;
+
+        render_progress_frame(p, disp_speed);
+
+        os_mutex_lock(&p->mu);
+        if (!p->stop_flag) {
+            os_cond_timedwait_ms(&p->cv, &p->mu, 50);
+        }
+    }
+    os_mutex_unlock(&p->mu);
+}
+
+#if defined(_WIN32)
+static unsigned __stdcall progress_thread_fn(void *arg) {
+    progress_loop((Progress *)arg);
+    return 0;
+}
+#else
+static void *progress_thread_fn(void *arg) {
+    progress_loop((Progress *)arg);
+    return NULL;
+}
+#endif
+
+static void progress_start(Progress *p, uint64_t total_bytes, size_t total_files,
+                           bool show_files, bool quiet) {
+    memset(p, 0, sizeof(*p));
+    a_u64_init(&p->bytes_done, 0);
+    a_sz_init(&p->files_done, 0);
+    p->total_bytes = total_bytes;
+    p->total_files = total_files;
+    p->show_files = show_files;
+#if defined(_WIN32)
+    p->show_bar = (!quiet && os_is_tty(_fileno(stderr)) && total_files > 0);
+#else
+    p->show_bar = (!quiet && os_is_tty(STDERR_FILENO) && total_files > 0);
+#endif
+    p->start_time = now_sec();
+
+    if (p->show_bar) {
+        os_mutex_init(&p->mu);
+        os_cond_init(&p->cv);
+        p->stop_flag = false;
+#if defined(_WIN32)
+        uintptr_t h = _beginthreadex(NULL, 0, progress_thread_fn, p, 0, NULL);
+        if (h != 0) {
+            p->thread = (HANDLE)h;
+            p->active = true;
+        }
+#else
+        if (pthread_create(&p->thread, NULL, progress_thread_fn, p) == 0) {
+            p->active = true;
+        }
+#endif
+    }
+}
+
+static void progress_stop(Progress *p) {
+    p->elapsed = now_sec() - p->start_time;
+    if (p->active) {
+        os_mutex_lock(&p->mu);
+        p->stop_flag = true;
+        os_cond_signal(&p->cv);
+        os_mutex_unlock(&p->mu);
+#if defined(_WIN32)
+        WaitForSingleObject(p->thread, INFINITE);
+        CloseHandle(p->thread);
+#else
+        pthread_join(p->thread, NULL);
+#endif
+        os_cond_destroy(&p->cv);
+        os_mutex_destroy(&p->mu);
+        p->active = false;
+        if (p->bar_drawn) {
+            fprintf(stderr, "\r\033[K");
+            fflush(stderr);
+            p->bar_drawn = false;
+        }
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * Fast hardware-accelerated file hashing
+ * --------------------------------------------------------------------------- */
+static os_err_t hash_file_with_ctx(const char *path, uint64_t size_hint, uint8_t *buf,
+                                   Sha256Ctx *ctx, Progress *prog, uint8_t out_hash[HASH_BIN_LEN]) {
+#if defined(_WIN32)
+    (void)size_hint;
+    wchar_t *wpath = win_open_path(path);
+    HANDLE h = CreateFileW(
+        wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        return GetLastError();
+    }
+    sha256_ctx_reset(ctx);
+    for (;;) {
+        DWORD n = 0;
+        if (!ReadFile(h, buf, READ_BUF_SIZE, &n, NULL)) {
+            DWORD err = GetLastError();
+            CloseHandle(h);
+            return err;
+        }
+        if (n == 0) break;
+        sha256_ctx_update(ctx, buf, (size_t)n);
+        if (prog) {
+            a_u64_add(&prog->bytes_done, (uint64_t)n);
+        }
+    }
+    CloseHandle(h);
+    sha256_ctx_final(ctx, out_hash);
+    if (prog) {
+        a_sz_fetch_add(&prog->files_done, 1);
+    }
+    return OS_ERR_OK;
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return errno;
+    }
+#ifdef F_RDAHEAD
+    if (size_hint >= READ_BUF_SIZE) {
+        (void)fcntl(fd, F_RDAHEAD, 1);
+    }
+#else
+    (void)size_hint;
+#endif
+    sha256_ctx_reset(ctx);
+    for (;;) {
+        ssize_t n = read(fd, buf, READ_BUF_SIZE);
+        if (n > 0) {
+            sha256_ctx_update(ctx, buf, (size_t)n);
+            if (prog) {
+                a_u64_add(&prog->bytes_done, (uint64_t)n);
+            }
+        } else if (n == 0) {
+            break;
+        } else {
+            if (errno == EINTR) continue;
+            int err = errno;
+            close(fd);
+            return err;
+        }
+    }
+    close(fd);
+    sha256_ctx_final(ctx, out_hash);
+    if (prog) {
+        a_sz_fetch_add(&prog->files_done, 1);
+    }
+    return OS_ERR_OK;
+#endif
+}
+
+/* ---------------------------------------------------------------------------
+ * Single-file parallel hashing helper
+ * --------------------------------------------------------------------------- */
+typedef struct {
+    const char *path;
+    uint64_t size;
+    Progress *prog;
+    uint8_t hash[HASH_BIN_LEN];
+    os_err_t err;
+} SingleHashJob;
+
+static void run_single_hash_job(SingleHashJob *job) {
+    uint8_t *buf = xmalloc(READ_BUF_SIZE);
+    Sha256Ctx ctx;
+    sha256_ctx_create(&ctx);
+    job->err = hash_file_with_ctx(job->path, job->size, buf, &ctx, job->prog, job->hash);
+    sha256_ctx_destroy(&ctx);
+    free(buf);
+}
+
+#if defined(_WIN32)
+static unsigned __stdcall single_hash_thread(void *arg) {
+    run_single_hash_job((SingleHashJob *)arg);
+    return 0;
+}
+#else
+static void *single_hash_thread(void *arg) {
+    run_single_hash_job((SingleHashJob *)arg);
+    return NULL;
+}
+#endif
+
+/* ---------------------------------------------------------------------------
+ * Folder entry representation & fast recursive scanner
+ * --------------------------------------------------------------------------- */
+typedef struct {
+    char type;        /* 'F' = regular file, 'L' = symlink */
+    char *relpath;
+    char *fullpath;
+    uint64_t size;
+    uint64_t dev;
+    uint64_t ino;
+    uint8_t hash[HASH_BIN_LEN];
+    bool hashed;
+} Entry;
+
+typedef struct {
+    Entry *items;
+    size_t count;
+    size_t cap;
+    bool ignore_junk;
+    bool skip_root_checksums;
+    size_t ignored_count;
+    os_err_t err;
+    char *err_path;
+} EntryList;
+
+static bool is_os_junk_name(const char *name) {
+    /* macOS AppleDouble sidecars (._filename, ._.DS_Store, etc.) */
+    if (name[0] == '.' && name[1] == '_') {
+        return true;
+    }
+    return strcmp(name, ".DS_Store") == 0 ||
+           strcmp(name, ".VolumeIcon.icns") == 0 ||
+           strcmp(name, ".apdisk") == 0 ||
+           strcmp(name, ".Spotlight-V100") == 0 ||
+           strcmp(name, ".Trashes") == 0 ||
+           strcmp(name, ".fseventsd") == 0 ||
+           strcmp(name, ".TemporaryItems") == 0 ||
+           strcmp(name, ".DocumentRevisions-V100") == 0 ||
+           strcmp(name, "Thumbs.db") == 0 ||
+           strcmp(name, "desktop.ini") == 0 ||
+           strcmp(name, "$RECYCLE.BIN") == 0 ||
+           strcmp(name, "System Volume Information") == 0;
+}
+
+static void entry_list_init(EntryList *list, bool ignore_junk) {
+    memset(list, 0, sizeof(*list));
+    list->ignore_junk = ignore_junk;
+}
+
+static void entry_list_free(EntryList *list) {
+    for (size_t i = 0; i < list->count; i++) {
+        free(list->items[i].relpath);
+        free(list->items[i].fullpath);
+    }
+    free(list->items);
+    free(list->err_path);
+}
+
+static void entry_list_push(EntryList *list, Entry e) {
+    if (list->count == list->cap) {
+        list->cap = list->cap ? list->cap * 2 : 256;
+        list->items = xrealloc(list->items, list->cap * sizeof(Entry));
+    }
+    list->items[list->count++] = e;
+}
+
+#if !defined(_WIN32)
+static char *readlinkat_alloc(int dfd, const char *name, size_t *out_len) {
+    size_t cap = 256;
+    for (;;) {
+        char *buf = xmalloc(cap);
+        ssize_t n = readlinkat(dfd, name, buf, cap);
+        if (n < 0) {
+            free(buf);
+            return NULL;
+        }
+        if ((size_t)n < cap) {
+            buf[n] = '\0';
+            *out_len = (size_t)n;
+            return buf;
+        }
+        free(buf);
+        cap *= 2;
+    }
+}
+#endif
+
+static void scan_dir_recursive(EntryList *list, const char *full_dir, const char *rel_prefix) {
+    if (list->err != OS_ERR_OK) return;
+
+#if defined(_WIN32)
+    char *pattern = join_path(full_dir, "*");
+    wchar_t *wpat = win_open_path(pattern);
+    free(pattern);
+
+    WIN32_FIND_DATAW ffd;
+    HANDLE hFind = FindFirstFileExW(
+        wpat, FindExInfoBasic, &ffd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    free(wpat);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        DWORD gle = GetLastError();
+        if (gle != ERROR_FILE_NOT_FOUND && gle != ERROR_NO_MORE_FILES) {
+            list->err = gle;
+            list->err_path = xstrdup(full_dir);
+        }
+        return;
+    }
+
+    do {
+        char *name = wide_to_utf8(ffd.cFileName);
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+            free(name);
+            continue;
+        }
+        if (list->skip_root_checksums && rel_prefix[0] == '\0' && strcmp(name, "checksums.sha256") == 0) {
+            free(name);
+            continue;
+        }
+        if (list->ignore_junk && is_os_junk_name(name)) {
+            list->ignored_count++;
+            free(name);
+            continue;
+        }
+
+        char *rel = rel_prefix[0] ? join_path(rel_prefix, name) : xstrdup(name);
+        char *full = join_path(full_dir, name);
+        free(name);
+
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            if (ffd.dwReserved0 == IO_REPARSE_TAG_SYMLINK) {
+                os_err_t lerr = OS_ERR_OK;
+                char *target = win_read_symlink_utf8(full, &lerr);
+                if (!target) {
+                    list->err = lerr;
+                    list->err_path = full;
+                    free(rel);
+                    break;
+                }
+                size_t tlen = strlen(target);
+                Entry e;
+                memset(&e, 0, sizeof(e));
+                e.type = 'L';
+                e.relpath = rel;
+                e.fullpath = full;
+                e.size = tlen;
+                sha256_oneshot(target, tlen, e.hash);
+                e.hashed = true;
+                free(target);
+                entry_list_push(list, e);
+            } else {
+                /* Skip directory junctions/mount points to avoid symlink cycles */
+                free(rel);
+                free(full);
+            }
+        } else if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            scan_dir_recursive(list, full, rel);
+            free(rel);
+            free(full);
+            if (list->err != OS_ERR_OK) break;
+        } else {
+            Entry e;
+            memset(&e, 0, sizeof(e));
+            e.type = 'F';
+            e.relpath = rel;
+            e.fullpath = full;
+            e.size = ((uint64_t)ffd.nFileSizeHigh << 32) | (uint64_t)ffd.nFileSizeLow;
+            e.hashed = false;
+            entry_list_push(list, e);
+        }
+    } while (FindNextFileW(hFind, &ffd));
+
+    DWORD end_err = GetLastError();
+    FindClose(hFind);
+    if (list->err == OS_ERR_OK && end_err != ERROR_NO_MORE_FILES && end_err != 0) {
+        list->err = end_err;
+        list->err_path = xstrdup(full_dir);
+    }
+#else
+    DIR *dir = opendir(full_dir);
+    if (!dir) {
+        list->err = errno;
+        list->err_path = xstrdup(full_dir);
+        return;
+    }
+    int dfd = dirfd(dir);
+
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        const char *name = de->d_name;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+            continue;
+        }
+        if (list->skip_root_checksums && rel_prefix[0] == '\0' && strcmp(name, "checksums.sha256") == 0) {
+            continue;
+        }
+        if (list->ignore_junk && is_os_junk_name(name)) {
+            list->ignored_count++;
+            continue;
+        }
+
+        struct stat st;
+        if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            list->err = errno;
+            list->err_path = join_path(full_dir, name);
+            break;
+        }
+
+        char *rel = rel_prefix[0] ? join_path(rel_prefix, name) : xstrdup(name);
+        char *full = join_path(full_dir, name);
+
+        if (S_ISDIR(st.st_mode)) {
+            scan_dir_recursive(list, full, rel);
+            free(rel);
+            free(full);
+            if (list->err != OS_ERR_OK) break;
+        } else if (S_ISREG(st.st_mode)) {
+            Entry e;
+            memset(&e, 0, sizeof(e));
+            e.type = 'F';
+            e.relpath = rel;
+            e.fullpath = full;
+            e.size = (uint64_t)st.st_size;
+            e.dev = (uint64_t)st.st_dev;
+            e.ino = (uint64_t)st.st_ino;
+            e.hashed = false;
+            entry_list_push(list, e);
+        } else if (S_ISLNK(st.st_mode)) {
+            size_t tlen = 0;
+            char *target = readlinkat_alloc(dfd, name, &tlen);
+            if (!target) {
+                list->err = errno;
+                list->err_path = full;
+                free(rel);
+                break;
+            }
+            Entry e;
+            memset(&e, 0, sizeof(e));
+            e.type = 'L';
+            e.relpath = rel;
+            e.fullpath = full;
+            e.size = tlen;
+            e.dev = (uint64_t)st.st_dev;
+            e.ino = (uint64_t)st.st_ino;
+            sha256_oneshot(target, tlen, e.hash);
+            e.hashed = true;
+            free(target);
+            entry_list_push(list, e);
+        } else {
+            free(rel);
+            free(full);
+        }
+    }
+
+    closedir(dir);
+#endif
+}
+
+static int cmp_entry_relpath(const void *a, const void *b) {
+    const Entry *ea = (const Entry *)a;
+    const Entry *eb = (const Entry *)b;
+    return strcmp(ea->relpath, eb->relpath);
+}
+
+typedef struct {
+    EntryList *list;
+    const char *root;
+} ScanThreadArg;
+
+static void run_scan_job(ScanThreadArg *sa) {
+    scan_dir_recursive(sa->list, sa->root, "");
+    if (sa->list->err == OS_ERR_OK && sa->list->count > 1) {
+        qsort(sa->list->items, sa->list->count, sizeof(Entry), cmp_entry_relpath);
+    }
+}
+
+#if defined(_WIN32)
+static unsigned __stdcall scan_thread_fn(void *arg) {
+    run_scan_job((ScanThreadArg *)arg);
+    return 0;
+}
+#else
+static void *scan_thread_fn(void *arg) {
+    run_scan_job((ScanThreadArg *)arg);
+    return NULL;
+}
+#endif
+
+/* ---------------------------------------------------------------------------
+ * Lock-free multithreaded file hashing pool (LPT-scheduled: largest first)
+ * --------------------------------------------------------------------------- */
+typedef struct {
+    Entry *entry;
+    Entry *copy_to; /* Optional: if same dev/ino hardlink, copy hash here */
+} HashTask;
+
+typedef struct {
+    HashTask *tasks;
+    size_t count;
+    Progress *prog;
+    atomic_sz_t next_idx;
+    atomic_i32_t err_code;
+    os_mutex_t err_mu;
+    char *err_path;
+} HashPool;
+
+static int cmp_task_size_desc(const void *a, const void *b) {
+    const HashTask *ta = (const HashTask *)a;
+    const HashTask *tb = (const HashTask *)b;
+    if (ta->entry->size < tb->entry->size) return 1;
+    if (ta->entry->size > tb->entry->size) return -1;
+    return 0;
+}
+
+static void run_worker_loop(HashPool *pool) {
+    uint8_t *buf = xmalloc(READ_BUF_SIZE);
+    Sha256Ctx ctx;
+    sha256_ctx_create(&ctx);
+
+    for (;;) {
+        if (a_i32_load(&pool->err_code) != 0) {
+            break;
+        }
+        size_t idx = a_sz_fetch_add(&pool->next_idx, 1);
+        if (idx >= pool->count) break;
+
+        Entry *e = pool->tasks[idx].entry;
+        os_err_t rc = hash_file_with_ctx(e->fullpath, e->size, buf, &ctx, pool->prog, e->hash);
+        if (rc != OS_ERR_OK) {
+            int expected = 0;
+            if (a_i32_cas(&pool->err_code, &expected, (int)rc)) {
+                os_mutex_lock(&pool->err_mu);
+                pool->err_path = xstrdup(e->fullpath);
+                os_mutex_unlock(&pool->err_mu);
+            }
+            break;
+        }
+        e->hashed = true;
+        if (pool->tasks[idx].copy_to) {
+            memcpy(pool->tasks[idx].copy_to->hash, e->hash, HASH_BIN_LEN);
+            pool->tasks[idx].copy_to->hashed = true;
+        }
+    }
+
+    sha256_ctx_destroy(&ctx);
+    free(buf);
+}
+
+#if defined(_WIN32)
+static unsigned __stdcall worker_thread_fn(void *arg) {
+    run_worker_loop((HashPool *)arg);
+    return 0;
+}
+#else
+static void *worker_thread_fn(void *arg) {
+    run_worker_loop((HashPool *)arg);
+    return NULL;
+}
+#endif
+
+static os_err_t run_hash_pool(HashTask *tasks, size_t count, int num_jobs,
+                              Progress *prog, char **out_err_path) {
+    if (count == 0) return OS_ERR_OK;
+
+    if (count > 1) {
+        qsort(tasks, count, sizeof(HashTask), cmp_task_size_desc);
+    }
+
+    int nthreads = num_jobs;
+    if ((size_t)nthreads > count) nthreads = (int)count;
+    if (nthreads < 1) nthreads = 1;
+    if (nthreads > MAX_THREADS) nthreads = MAX_THREADS;
+
+    HashPool pool;
+    pool.tasks = tasks;
+    pool.count = count;
+    pool.prog = prog;
+    a_sz_init(&pool.next_idx, 0);
+    a_i32_init(&pool.err_code, 0);
+    os_mutex_init(&pool.err_mu);
+    pool.err_path = NULL;
+
+    if (nthreads == 1) {
+        run_worker_loop(&pool);
+    } else {
+        os_thread_t threads[MAX_THREADS];
+        int started = 0;
+        for (int i = 0; i < nthreads; i++) {
+#if defined(_WIN32)
+            uintptr_t h = _beginthreadex(NULL, 0, worker_thread_fn, &pool, 0, NULL);
+            if (h != 0) threads[started++] = (HANDLE)h;
+#else
+            if (pthread_create(&threads[started], NULL, worker_thread_fn, &pool) == 0) started++;
+#endif
+        }
+        if (started == 0) {
+            run_worker_loop(&pool);
+        } else {
+            for (int i = 0; i < started; i++) {
+#if defined(_WIN32)
+                WaitForSingleObject(threads[i], INFINITE);
+                CloseHandle(threads[i]);
+#else
+                pthread_join(threads[i], NULL);
+#endif
+            }
+        }
+    }
+
+    os_mutex_destroy(&pool.err_mu);
+    int rc = a_i32_load(&pool.err_code);
+    if (rc != 0) {
+        *out_err_path = pool.err_path;
+    }
+    return (os_err_t)rc;
+}
+
+/* Compute exact same manifest digest format: "<type>\t<64-hex>\t<relpath>\n" */
+static void compute_manifest_hash(const EntryList *list, uint8_t out_hash[HASH_BIN_LEN]) {
+    Sha256Ctx ctx;
+    sha256_ctx_create(&ctx);
+    char prefix[HASH_HEX_LEN + 4];
+    for (size_t i = 0; i < list->count; i++) {
+        const Entry *e = &list->items[i];
+        prefix[0] = e->type;
+        prefix[1] = '\t';
+        bytes_to_hex(e->hash, prefix + 2);
+        prefix[2 + HASH_HEX_LEN] = '\t';
+        sha256_ctx_update(&ctx, prefix, (size_t)(3 + HASH_HEX_LEN));
+        sha256_ctx_update(&ctx, e->relpath, strlen(e->relpath));
+        sha256_ctx_update(&ctx, "\n", 1);
+    }
+    sha256_ctx_final(&ctx, out_hash);
+    sha256_ctx_destroy(&ctx);
+}
+
+static const char *item_word(size_t n) {
+    return n == 1 ? "item" : "items";
+}
+
+static const char *file_word(size_t n) {
+    return n == 1 ? "file" : "files";
+}
+
+/* ---------------------------------------------------------------------------
+ * Folder comparison mode
+ * --------------------------------------------------------------------------- */
+typedef enum {
+    DIFF_HASH = 0,
+    DIFF_SIZE,
+    DIFF_TYPE,
+    DIFF_SYMLINK
+} DiffKind;
+
+typedef struct {
+    DiffKind kind;
+    const Entry *src;
+    const Entry *dst;
+} MismatchItem;
+
+static int cmp_mismatch_relpath(const void *a, const void *b) {
+    const MismatchItem *ma = (const MismatchItem *)a;
+    const MismatchItem *mb = (const MismatchItem *)b;
+    return strcmp(ma->src->relpath, mb->src->relpath);
+}
+
+static int run_folder_mode(const char *source_path, const char *target_path,
+                           bool ignore_junk, bool full_hash, bool quiet, int num_jobs) {
+    PathStat src_st, dst_st;
+    char errbuf[256];
+    if (!query_path_stat(source_path, &src_st)) {
+        fprintf(stderr, "%sError:%s Cannot access source folder: %s (%s)\n",
+                C_RED, C_RESET, source_path, os_strerror_buf(src_st.err, errbuf, sizeof(errbuf)));
+        return 2;
+    }
+
+    bool hash_mode = false;
+    if (!query_path_stat(target_path, &dst_st)) {
+        if (is_not_found_err(dst_st.err) && is_sha256_hex(target_path)) {
+            hash_mode = true;
+        } else {
+            fprintf(stderr, "%sError:%s Copy folder not found: %s\n", C_RED, C_RESET, target_path);
+            return 2;
+        }
+    } else if (!dst_st.is_dir) {
+        fprintf(stderr, "%sError:%s Source is a folder, so copy must also be a folder (or a SHA-256 hash): %s\n",
+                C_RED, C_RESET, target_path);
+        return 2;
+    }
+
+    if (!hash_mode && same_identity(&src_st, &dst_st)) {
+        printf("%sWarning:%s Both arguments point to the exact same folder.\n", C_YELLOW, C_RESET);
+    }
+
+    EntryList src_list, dst_list;
+    entry_list_init(&src_list, ignore_junk);
+    entry_list_init(&dst_list, ignore_junk);
+
+    if (hash_mode) {
+        ScanThreadArg sa = { .list = &src_list, .root = source_path };
+        run_scan_job(&sa);
+    } else {
+        ScanThreadArg sa = { .list = &src_list, .root = source_path };
+        ScanThreadArg sb = { .list = &dst_list, .root = target_path };
+#if defined(_WIN32)
+        uintptr_t h = _beginthreadex(NULL, 0, scan_thread_fn, &sb, 0, NULL);
+        run_scan_job(&sa);
+        if (h != 0) {
+            WaitForSingleObject((HANDLE)h, INFINITE);
+            CloseHandle((HANDLE)h);
+        } else {
+            run_scan_job(&sb);
+        }
+#else
+        pthread_t t;
+        if (pthread_create(&t, NULL, scan_thread_fn, &sb) == 0) {
+            run_scan_job(&sa);
+            pthread_join(t, NULL);
+        } else {
+            run_scan_job(&sa);
+            run_scan_job(&sb);
+        }
+#endif
+    }
+
+    if (src_list.err != OS_ERR_OK) {
+        fprintf(stderr, "%sError:%s Cannot read %s: %s\n",
+                C_RED, C_RESET, src_list.err_path ? src_list.err_path : source_path,
+                os_strerror_buf(src_list.err, errbuf, sizeof(errbuf)));
+        entry_list_free(&src_list);
+        entry_list_free(&dst_list);
+        return 2;
+    }
+    if (!hash_mode && dst_list.err != OS_ERR_OK) {
+        fprintf(stderr, "%sError:%s Cannot read %s: %s\n",
+                C_RED, C_RESET, dst_list.err_path ? dst_list.err_path : target_path,
+                os_strerror_buf(dst_list.err, errbuf, sizeof(errbuf)));
+        entry_list_free(&src_list);
+        entry_list_free(&dst_list);
+        return 2;
+    }
+
+    /* Folder vs expected SHA-256 hash */
+    if (hash_mode) {
+        HashTask *tasks = xmalloc(src_list.count * sizeof(HashTask));
+        size_t tcount = 0;
+        uint64_t total_bytes = 0;
+        for (size_t i = 0; i < src_list.count; i++) {
+            if (src_list.items[i].type == 'F') {
+                tasks[tcount++] = (HashTask){ .entry = &src_list.items[i], .copy_to = NULL };
+                total_bytes += src_list.items[i].size;
+            }
+        }
+        Progress prog;
+        progress_start(&prog, total_bytes, tcount, true, quiet);
+        char *err_path = NULL;
+        os_err_t rc = run_hash_pool(tasks, tcount, num_jobs, &prog, &err_path);
+        progress_stop(&prog);
+        free(tasks);
+
+        if (rc != OS_ERR_OK) {
+            fprintf(stderr, "%sError:%s Failed to read %s: %s\n",
+                    C_RED, C_RESET, err_path, os_strerror_buf(rc, errbuf, sizeof(errbuf)));
+            free(err_path);
+            entry_list_free(&src_list);
+            return 2;
+        }
+
+        uint8_t src_bin[HASH_BIN_LEN];
+        char src_hex[HASH_HEX_LEN + 1], exp_hex[HASH_HEX_LEN + 1], stats[96];
+        compute_manifest_hash(&src_list, src_bin);
+        bytes_to_hex(src_bin, src_hex);
+        lowercase_hex(target_path, exp_hex);
+        format_stats(a_u64_load(&prog.bytes_done), prog.elapsed, stats, sizeof(stats));
+
+        printf("%sSource:%s   %s  %s(%s, %zu %s)%s\n",
+               C_BOLD, C_RESET, src_hex, C_DIM, source_path, src_list.count, item_word(src_list.count), C_RESET);
+        printf("%sExpected:%s %s\n", C_BOLD, C_RESET, exp_hex);
+
+        int exit_code;
+        if (strcmp(src_hex, exp_hex) == 0) {
+            printf("%s%s✓ MATCH%s — Folder SHA-256 checksum matches. %s(%s)%s\n",
+                   C_GREEN, C_BOLD, C_RESET, C_DIM, stats, C_RESET);
+            exit_code = 0;
+        } else {
+            printf("%s%s✗ MISMATCH%s — Folder SHA-256 checksum differs! %s(%s)%s\n",
+                   C_RED, C_BOLD, C_RESET, C_DIM, stats, C_RESET);
+            exit_code = 1;
+        }
+        if (src_list.ignored_count > 0) {
+            printf("%sNote: ignored %zu OS metadata %s (use -a to include).%s\n",
+                   C_DIM, src_list.ignored_count, item_word(src_list.ignored_count), C_RESET);
+        }
+        entry_list_free(&src_list);
+        return exit_code;
+    }
+
+    /* Folder vs Folder: O(N) merge walk */
+    size_t max_tasks = src_list.count + dst_list.count;
+    HashTask *tasks = xmalloc(max_tasks * sizeof(HashTask));
+    size_t task_count = 0;
+    uint64_t total_bytes = 0;
+
+    typedef struct { Entry *s; Entry *d; } SameSizePair;
+    size_t min_cnt = src_list.count < dst_list.count ? src_list.count : dst_list.count;
+    SameSizePair *pairs = xmalloc(min_cnt * sizeof(SameSizePair));
+    size_t pair_count = 0;
+
+    const Entry **missing = xmalloc(src_list.count * sizeof(Entry *));
+    size_t miss_count = 0;
+
+    const Entry **extra = xmalloc(dst_list.count * sizeof(Entry *));
+    size_t extra_count = 0;
+
+    MismatchItem *mismatches = xmalloc((src_list.count + dst_list.count) * sizeof(MismatchItem));
+    size_t mism_count = 0;
+
+    bool skipped_any_hash = false;
+
+    size_t i = 0, j = 0;
+    while (i < src_list.count || j < dst_list.count) {
+        int cmp;
+        if (i < src_list.count && j < dst_list.count) {
+            cmp = strcmp(src_list.items[i].relpath, dst_list.items[j].relpath);
+        } else if (i < src_list.count) {
+            cmp = -1;
+        } else {
+            cmp = 1;
+        }
+
+        if (cmp < 0) {
+            missing[miss_count++] = &src_list.items[i];
+            if (src_list.items[i].type == 'F') {
+                if (full_hash) {
+                    tasks[task_count++] = (HashTask){ .entry = &src_list.items[i], .copy_to = NULL };
+                    total_bytes += src_list.items[i].size;
+                } else {
+                    skipped_any_hash = true;
+                }
+            }
+            i++;
+        } else if (cmp > 0) {
+            extra[extra_count++] = &dst_list.items[j];
+            if (dst_list.items[j].type == 'F') {
+                if (full_hash) {
+                    tasks[task_count++] = (HashTask){ .entry = &dst_list.items[j], .copy_to = NULL };
+                    total_bytes += dst_list.items[j].size;
+                } else {
+                    skipped_any_hash = true;
+                }
+            }
+            j++;
+        } else {
+            Entry *se = &src_list.items[i];
+            Entry *de = &dst_list.items[j];
+            if (se->type != de->type) {
+                mismatches[mism_count++] = (MismatchItem){ .kind = DIFF_TYPE, .src = se, .dst = de };
+                if (full_hash) {
+                    if (se->type == 'F') {
+                        tasks[task_count++] = (HashTask){ .entry = se, .copy_to = NULL };
+                        total_bytes += se->size;
+                    }
+                    if (de->type == 'F') {
+                        tasks[task_count++] = (HashTask){ .entry = de, .copy_to = NULL };
+                        total_bytes += de->size;
+                    }
+                } else if (se->type == 'F' || de->type == 'F') {
+                    skipped_any_hash = true;
+                }
+            } else if (se->type == 'L') {
+                if (memcmp(se->hash, de->hash, HASH_BIN_LEN) != 0) {
+                    mismatches[mism_count++] = (MismatchItem){ .kind = DIFF_SYMLINK, .src = se, .dst = de };
+                }
+            } else {
+                if (se->size != de->size) {
+                    mismatches[mism_count++] = (MismatchItem){ .kind = DIFF_SIZE, .src = se, .dst = de };
+                    if (full_hash) {
+                        tasks[task_count++] = (HashTask){ .entry = se, .copy_to = NULL };
+                        tasks[task_count++] = (HashTask){ .entry = de, .copy_to = NULL };
+                        total_bytes += se->size + de->size;
+                    } else {
+                        skipped_any_hash = true;
+                    }
+                } else {
+                    pairs[pair_count++] = (SameSizePair){ .s = se, .d = de };
+                    if (se->ino != 0 && se->dev == de->dev && se->ino == de->ino) {
+                        tasks[task_count++] = (HashTask){ .entry = se, .copy_to = de };
+                        total_bytes += se->size;
+                    } else {
+                        tasks[task_count++] = (HashTask){ .entry = se, .copy_to = NULL };
+                        tasks[task_count++] = (HashTask){ .entry = de, .copy_to = NULL };
+                        total_bytes += se->size + de->size;
+                    }
+                }
+            }
+            i++;
+            j++;
+        }
+    }
+
+    Progress prog;
+    progress_start(&prog, total_bytes, task_count, true, quiet);
+    char *err_path = NULL;
+    os_err_t rc = run_hash_pool(tasks, task_count, num_jobs, &prog, &err_path);
+    progress_stop(&prog);
+    free(tasks);
+
+    if (rc != OS_ERR_OK) {
+        fprintf(stderr, "%sError:%s Failed to read %s: %s\n",
+                C_RED, C_RESET, err_path, os_strerror_buf(rc, errbuf, sizeof(errbuf)));
+        free(err_path);
+        free(pairs);
+        free(missing);
+        free(extra);
+        free(mismatches);
+        entry_list_free(&src_list);
+        entry_list_free(&dst_list);
+        return 2;
+    }
+
+    for (size_t p = 0; p < pair_count; p++) {
+        if (memcmp(pairs[p].s->hash, pairs[p].d->hash, HASH_BIN_LEN) != 0) {
+            mismatches[mism_count++] = (MismatchItem){ .kind = DIFF_HASH, .src = pairs[p].s, .dst = pairs[p].d };
+        }
+    }
+    if (mism_count > 1) {
+        qsort(mismatches, mism_count, sizeof(MismatchItem), cmp_mismatch_relpath);
+    }
+
+    if (!skipped_any_hash) {
+        uint8_t src_bin[HASH_BIN_LEN], dst_bin[HASH_BIN_LEN];
+        char src_hex[HASH_HEX_LEN + 1], dst_hex[HASH_HEX_LEN + 1];
+        compute_manifest_hash(&src_list, src_bin);
+        compute_manifest_hash(&dst_list, dst_bin);
+        bytes_to_hex(src_bin, src_hex);
+        bytes_to_hex(dst_bin, dst_hex);
+        printf("%sSource:%s %s  %s(%s, %zu %s)%s\n",
+               C_BOLD, C_RESET, src_hex, C_DIM, source_path, src_list.count, item_word(src_list.count), C_RESET);
+        printf("%sCopy:%s   %s  %s(%s, %zu %s)%s\n",
+               C_BOLD, C_RESET, dst_hex, C_DIM, target_path, dst_list.count, item_word(dst_list.count), C_RESET);
+    } else {
+        printf("%sSource:%s %s  %s(%zu %s)%s\n",
+               C_BOLD, C_RESET, source_path, C_DIM, src_list.count, item_word(src_list.count), C_RESET);
+        printf("%sCopy:%s   %s  %s(%zu %s)%s\n",
+               C_BOLD, C_RESET, target_path, C_DIM, dst_list.count, item_word(dst_list.count), C_RESET);
+    }
+
+    char stats[96];
+    uint64_t hashed_bytes = a_u64_load(&prog.bytes_done);
+    format_stats(hashed_bytes, prog.elapsed, stats, sizeof(stats));
+
+    int exit_code = 0;
+    if (mism_count == 0 && miss_count == 0 && extra_count == 0) {
+        if (src_list.count == 0) {
+            printf("%s%s✓ MATCH%s — Both folders are empty (0 items).\n", C_GREEN, C_BOLD, C_RESET);
+        } else {
+            printf("%s%s✓ MATCH%s — All %zu %s match. %s(%s)%s\n",
+                   C_GREEN, C_BOLD, C_RESET, src_list.count, item_word(src_list.count),
+                   C_DIM, stats, C_RESET);
+        }
+        exit_code = 0;
+    } else {
+        if (mism_count > 0) {
+            printf("\n%s%sMismatched (%zu):%s\n", C_BOLD, C_RED, mism_count, C_RESET);
+            for (size_t k = 0; k < mism_count; k++) {
+                const MismatchItem *m = &mismatches[k];
+                if (m->kind == DIFF_TYPE) {
+                    printf("  %s✗%s %s  %s(%s vs %s)%s\n",
+                           C_RED, C_RESET, m->src->relpath, C_DIM,
+                           m->src->type == 'L' ? "symlink" : "file",
+                           m->dst->type == 'L' ? "symlink" : "file", C_RESET);
+                } else if (m->kind == DIFF_SYMLINK) {
+                    printf("  %s✗%s %s  %s(symlink target differs)%s\n",
+                           C_RED, C_RESET, m->src->relpath, C_DIM, C_RESET);
+                } else if (m->kind == DIFF_SIZE && !m->src->hashed) {
+                    char s1[32], s2[32];
+                    format_size(m->src->size, s1, sizeof(s1));
+                    format_size(m->dst->size, s2, sizeof(s2));
+                    printf("  %s✗%s %s  %s(size differs: %s vs %s)%s\n",
+                           C_RED, C_RESET, m->src->relpath, C_DIM, s1, s2, C_RESET);
+                } else {
+                    char h1[HASH_HEX_LEN + 1], h2[HASH_HEX_LEN + 1];
+                    bytes_to_hex(m->src->hash, h1);
+                    bytes_to_hex(m->dst->hash, h2);
+                    printf("  %s✗%s %s\n", C_RED, C_RESET, m->src->relpath);
+                    printf("    %ssource:%s %s\n", C_DIM, C_RESET, h1);
+                    printf("    %scopy:%s   %s\n", C_DIM, C_RESET, h2);
+                }
+            }
+        }
+        if (miss_count > 0) {
+            printf("\n%s%sMissing in copy (%zu):%s\n", C_BOLD, C_YELLOW, miss_count, C_RESET);
+            for (size_t k = 0; k < miss_count; k++) {
+                printf("  %s-%s %s\n", C_YELLOW, C_RESET, missing[k]->relpath);
+            }
+        }
+        if (extra_count > 0) {
+            printf("\n%s%sExtra in copy (%zu):%s\n", C_BOLD, C_YELLOW, extra_count, C_RESET);
+            for (size_t k = 0; k < extra_count; k++) {
+                printf("  %s+%s %s\n", C_YELLOW, C_RESET, extra[k]->relpath);
+            }
+        }
+
+        char summary[128] = "";
+        size_t pos = 0;
+        if (mism_count > 0) pos += (size_t)snprintf(summary + pos, sizeof(summary) - pos, "%zu mismatched", mism_count);
+        if (miss_count > 0) pos += (size_t)snprintf(summary + pos, sizeof(summary) - pos, "%s%zu missing", pos ? ", " : "", miss_count);
+        if (extra_count > 0) (void)snprintf(summary + pos, sizeof(summary) - pos, "%s%zu extra", pos ? ", " : "", extra_count);
+
+        if (task_count > 0) {
+            printf("\n%s%s✗ MISMATCH%s — Folders differ (%s). %s(%s)%s\n",
+                   C_RED, C_BOLD, C_RESET, summary, C_DIM, stats, C_RESET);
+        } else {
+            printf("\n%s%s✗ MISMATCH%s — Folders differ (%s).\n", C_RED, C_BOLD, C_RESET, summary);
+        }
+        exit_code = 1;
+    }
+
+    size_t total_ignored = src_list.ignored_count + dst_list.ignored_count;
+    if (total_ignored > 0) {
+        printf("%sNote: ignored %zu OS metadata %s (use -a to include).%s\n",
+               C_DIM, total_ignored, item_word(total_ignored), C_RESET);
+    }
+
+    free(pairs);
+    free(missing);
+    free(extra);
+    free(mismatches);
+    entry_list_free(&src_list);
+    entry_list_free(&dst_list);
+    return exit_code;
+}
+
+/* ---------------------------------------------------------------------------
+ * Single-file comparison mode
+ * --------------------------------------------------------------------------- */
+static int run_file_mode(const char *source_path, const char *target_path,
+                         bool full_hash, bool quiet) {
+    PathStat src_st;
+    char errbuf[256];
+    if (!query_path_stat(source_path, &src_st)) {
+        fprintf(stderr, "%sError:%s Source not found: %s\n", C_RED, C_RESET, source_path);
+        return 2;
+    }
+    if (!src_st.is_reg) {
+        fprintf(stderr, "%sError:%s Source is not a regular file or folder: %s\n", C_RED, C_RESET, source_path);
+        return 2;
+    }
+
+    bool hash_mode = false;
+    char *copy_path_alloc = NULL;
+    const char *copy_path = target_path;
+    PathStat dst_st;
+
+    if (query_path_stat(target_path, &dst_st)) {
+        if (dst_st.is_dir) {
+            copy_path_alloc = join_path(target_path, path_basename(source_path));
+            copy_path = copy_path_alloc;
+            if (!query_path_stat(copy_path, &dst_st)) {
+                fprintf(stderr, "%sError:%s Copy not found: %s\n", C_RED, C_RESET, copy_path);
+                free(copy_path_alloc);
+                return 2;
+            }
+        }
+        if (!dst_st.is_reg) {
+            fprintf(stderr, "%sError:%s Copy is not a regular file: %s\n", C_RED, C_RESET, copy_path);
+            free(copy_path_alloc);
+            return 2;
+        }
+    } else if (is_not_found_err(dst_st.err) && is_sha256_hex(target_path)) {
+        hash_mode = true;
+    } else {
+        fprintf(stderr, "%sError:%s Copy not found: %s\n", C_RED, C_RESET, target_path);
+        return 2;
+    }
+
+    if (hash_mode) {
+        Progress prog;
+        progress_start(&prog, src_st.size, 1, false, quiet);
+        uint8_t *buf = xmalloc(READ_BUF_SIZE);
+        Sha256Ctx ctx;
+        sha256_ctx_create(&ctx);
+        uint8_t src_bin[HASH_BIN_LEN];
+        os_err_t err = hash_file_with_ctx(source_path, src_st.size, buf, &ctx, &prog, src_bin);
+        sha256_ctx_destroy(&ctx);
+        free(buf);
+        progress_stop(&prog);
+
+        if (err != OS_ERR_OK) {
+            fprintf(stderr, "%sError:%s Cannot read source file: %s (%s)\n",
+                    C_RED, C_RESET, source_path, os_strerror_buf(err, errbuf, sizeof(errbuf)));
+            return 2;
+        }
+        char src_hex[HASH_HEX_LEN + 1], exp_hex[HASH_HEX_LEN + 1], stats[96];
+        bytes_to_hex(src_bin, src_hex);
+        lowercase_hex(target_path, exp_hex);
+        format_stats(a_u64_load(&prog.bytes_done), prog.elapsed, stats, sizeof(stats));
+
+        printf("%sSource:%s   %s  %s(%s)%s\n", C_BOLD, C_RESET, src_hex, C_DIM, source_path, C_RESET);
+        printf("%sExpected:%s %s\n", C_BOLD, C_RESET, exp_hex);
+        if (strcmp(src_hex, exp_hex) == 0) {
+            printf("%s%s✓ MATCH%s — SHA-256 checksums are identical. %s(%s)%s\n",
+                   C_GREEN, C_BOLD, C_RESET, C_DIM, stats, C_RESET);
+            return 0;
+        }
+        printf("%s%s✗ MISMATCH%s — SHA-256 checksums differ! %s(%s)%s\n",
+               C_RED, C_BOLD, C_RESET, C_DIM, stats, C_RESET);
+        return 1;
+    }
+
+    bool same_file = same_identity(&src_st, &dst_st);
+    if (same_file) {
+        printf("%sWarning:%s Both arguments point to the exact same file.\n", C_YELLOW, C_RESET);
+    }
+
+    if (!full_hash && src_st.size != dst_st.size) {
+        char s1[32], s2[32];
+        format_size(src_st.size, s1, sizeof(s1));
+        format_size(dst_st.size, s2, sizeof(s2));
+        printf("%sSource:%s %s  %s(%s)%s\n", C_BOLD, C_RESET, s1, C_DIM, source_path, C_RESET);
+        printf("%sCopy:%s   %s  %s(%s)%s\n", C_BOLD, C_RESET, s2, C_DIM, copy_path, C_RESET);
+        printf("%s%s✗ MISMATCH%s — File sizes differ (%llu vs %llu bytes); skipped hashing (use -f to force).\n",
+               C_RED, C_BOLD, C_RESET, (unsigned long long)src_st.size, (unsigned long long)dst_st.size);
+        free(copy_path_alloc);
+        return 1;
+    }
+
+    uint64_t total_bytes = same_file ? src_st.size : (src_st.size + dst_st.size);
+
+    Progress prog;
+    progress_start(&prog, total_bytes, same_file ? 1 : 2, false, quiet);
+
+    SingleHashJob j1 = { .path = source_path, .size = src_st.size, .prog = &prog, .err = OS_ERR_OK };
+    SingleHashJob j2 = { .path = copy_path,   .size = dst_st.size, .prog = &prog, .err = OS_ERR_OK };
+
+    if (same_file) {
+        run_single_hash_job(&j1);
+        j2.err = j1.err;
+        memcpy(j2.hash, j1.hash, HASH_BIN_LEN);
+    } else {
+#if defined(_WIN32)
+        uintptr_t h = _beginthreadex(NULL, 0, single_hash_thread, &j2, 0, NULL);
+        run_single_hash_job(&j1);
+        if (h != 0) {
+            WaitForSingleObject((HANDLE)h, INFINITE);
+            CloseHandle((HANDLE)h);
+        } else {
+            run_single_hash_job(&j2);
+        }
+#else
+        pthread_t t;
+        if (pthread_create(&t, NULL, single_hash_thread, &j2) == 0) {
+            run_single_hash_job(&j1);
+            pthread_join(t, NULL);
+        } else {
+            run_single_hash_job(&j1);
+            run_single_hash_job(&j2);
+        }
+#endif
+    }
+
+    progress_stop(&prog);
+
+    if (j1.err != OS_ERR_OK) {
+        fprintf(stderr, "%sError:%s Cannot read source file: %s (%s)\n",
+                C_RED, C_RESET, source_path, os_strerror_buf(j1.err, errbuf, sizeof(errbuf)));
+        free(copy_path_alloc);
+        return 2;
+    }
+    if (j2.err != OS_ERR_OK) {
+        fprintf(stderr, "%sError:%s Cannot read copy file: %s (%s)\n",
+                C_RED, C_RESET, copy_path, os_strerror_buf(j2.err, errbuf, sizeof(errbuf)));
+        free(copy_path_alloc);
+        return 2;
+    }
+
+    char h1[HASH_HEX_LEN + 1], h2[HASH_HEX_LEN + 1], stats[96];
+    bytes_to_hex(j1.hash, h1);
+    bytes_to_hex(j2.hash, h2);
+    format_stats(a_u64_load(&prog.bytes_done), prog.elapsed, stats, sizeof(stats));
+
+    printf("%sSource:%s %s  %s(%s)%s\n", C_BOLD, C_RESET, h1, C_DIM, source_path, C_RESET);
+    printf("%sCopy:%s   %s  %s(%s)%s\n", C_BOLD, C_RESET, h2, C_DIM, copy_path, C_RESET);
+
+    int exit_code;
+    if (memcmp(j1.hash, j2.hash, HASH_BIN_LEN) == 0) {
+        printf("%s%s✓ MATCH%s — SHA-256 checksums are identical. %s(%s)%s\n",
+               C_GREEN, C_BOLD, C_RESET, C_DIM, stats, C_RESET);
+        exit_code = 0;
+    } else {
+        printf("%s%s✗ MISMATCH%s — SHA-256 checksums differ! %s(%s)%s\n",
+               C_RED, C_BOLD, C_RESET, C_DIM, stats, C_RESET);
+        exit_code = 1;
+    }
+
+    free(copy_path_alloc);
+    return exit_code;
+}
+
+/* ---------------------------------------------------------------------------
+ * Generate .sha256 checksum file mode (-g / --generate)
+ * --------------------------------------------------------------------------- */
+static int run_generate_one(const char *target_path, bool ignore_junk, bool quiet, int num_jobs) {
+    PathStat st;
+    char errbuf[256];
+    if (!query_path_stat(target_path, &st)) {
+        fprintf(stderr, "%sError:%s Path not found: %s\n", C_RED, C_RESET, target_path);
+        return 2;
+    }
+
+    if (st.is_reg) {
+        Progress prog;
+        progress_start(&prog, st.size, 1, false, quiet);
+        uint8_t *buf = xmalloc(READ_BUF_SIZE);
+        Sha256Ctx ctx;
+        sha256_ctx_create(&ctx);
+        uint8_t hash_bin[HASH_BIN_LEN];
+        os_err_t err = hash_file_with_ctx(target_path, st.size, buf, &ctx, &prog, hash_bin);
+        sha256_ctx_destroy(&ctx);
+        free(buf);
+        progress_stop(&prog);
+
+        if (err != OS_ERR_OK) {
+            fprintf(stderr, "%sError:%s Cannot read file: %s (%s)\n",
+                    C_RED, C_RESET, target_path, os_strerror_buf(err, errbuf, sizeof(errbuf)));
+            return 2;
+        }
+
+        char hash_hex[HASH_HEX_LEN + 1], stats[96];
+        bytes_to_hex(hash_bin, hash_hex);
+        format_stats(a_u64_load(&prog.bytes_done), prog.elapsed, stats, sizeof(stats));
+
+        size_t plen = strlen(target_path);
+        char *out_path = xmalloc(plen + 8);
+        memcpy(out_path, target_path, plen);
+        memcpy(out_path + plen, ".sha256", 8);
+
+        FILE *fp = utf8_fopen(out_path, "wb");
+        if (!fp) {
+            fprintf(stderr, "%sError:%s Cannot write %s: %s\n",
+                    C_RED, C_RESET, out_path, strerror(errno));
+            free(out_path);
+            return 2;
+        }
+        fprintf(fp, "%s  %s\n", hash_hex, path_basename(target_path));
+        if (ferror(fp) || fclose(fp) != 0) {
+            fprintf(stderr, "%sError:%s Failed while writing %s\n", C_RED, C_RESET, out_path);
+            free(out_path);
+            return 2;
+        }
+
+        printf("%sSHA-256:%s %s  %s(%s)%s\n", C_BOLD, C_RESET, hash_hex, C_DIM, target_path, C_RESET);
+        printf("%s%s✓ Saved:%s %s  %s(%s)%s\n", C_GREEN, C_BOLD, C_RESET, out_path, C_DIM, stats, C_RESET);
+        free(out_path);
+        return 0;
+    }
+
+    if (st.is_dir) {
+        EntryList list;
+        entry_list_init(&list, ignore_junk);
+        list.skip_root_checksums = true;
+        ScanThreadArg sa = { .list = &list, .root = target_path };
+        run_scan_job(&sa);
+
+        if (list.err != OS_ERR_OK) {
+            fprintf(stderr, "%sError:%s Cannot read %s: %s\n",
+                    C_RED, C_RESET, list.err_path ? list.err_path : target_path,
+                    os_strerror_buf(list.err, errbuf, sizeof(errbuf)));
+            entry_list_free(&list);
+            return 2;
+        }
+
+        HashTask *tasks = xmalloc(list.count * sizeof(HashTask));
+        size_t tcount = 0;
+        uint64_t total_bytes = 0;
+        for (size_t i = 0; i < list.count; i++) {
+            if (list.items[i].type == 'F') {
+                tasks[tcount++] = (HashTask){ .entry = &list.items[i], .copy_to = NULL };
+                total_bytes += list.items[i].size;
+            }
+        }
+
+        Progress prog;
+        progress_start(&prog, total_bytes, tcount, true, quiet);
+        char *err_path = NULL;
+        os_err_t rc = run_hash_pool(tasks, tcount, num_jobs, &prog, &err_path);
+        progress_stop(&prog);
+        free(tasks);
+
+        if (rc != OS_ERR_OK) {
+            fprintf(stderr, "%sError:%s Failed to read %s: %s\n",
+                    C_RED, C_RESET, err_path, os_strerror_buf(rc, errbuf, sizeof(errbuf)));
+            free(err_path);
+            entry_list_free(&list);
+            return 2;
+        }
+
+        char *out_path = join_path(target_path, "checksums.sha256");
+        FILE *fp = utf8_fopen(out_path, "wb");
+        if (!fp) {
+            fprintf(stderr, "%sError:%s Cannot write %s: %s\n",
+                    C_RED, C_RESET, out_path, strerror(errno));
+            free(out_path);
+            entry_list_free(&list);
+            return 2;
+        }
+
+        for (size_t i = 0; i < list.count; i++) {
+            if (list.items[i].type == 'F') {
+                char hex[HASH_HEX_LEN + 1];
+                bytes_to_hex(list.items[i].hash, hex);
+                fprintf(fp, "%s  %s\n", hex, list.items[i].relpath);
+            }
+        }
+        if (ferror(fp) || fclose(fp) != 0) {
+            fprintf(stderr, "%sError:%s Failed while writing %s\n", C_RED, C_RESET, out_path);
+            free(out_path);
+            entry_list_free(&list);
+            return 2;
+        }
+
+        uint8_t folder_bin[HASH_BIN_LEN];
+        char folder_hex[HASH_HEX_LEN + 1], stats[96];
+        compute_manifest_hash(&list, folder_bin);
+        bytes_to_hex(folder_bin, folder_hex);
+        format_stats(a_u64_load(&prog.bytes_done), prog.elapsed, stats, sizeof(stats));
+
+        printf("%sFolder:%s  %s  %s(%s, %zu %s)%s\n",
+               C_BOLD, C_RESET, folder_hex, C_DIM, target_path, tcount, file_word(tcount), C_RESET);
+        printf("%s%s✓ Saved:%s %s  %s(%s)%s\n", C_GREEN, C_BOLD, C_RESET, out_path, C_DIM, stats, C_RESET);
+        if (list.ignored_count > 0) {
+            printf("%sNote: ignored %zu OS metadata %s (use -a to include).%s\n",
+                   C_DIM, list.ignored_count, item_word(list.ignored_count), C_RESET);
+        }
+
+        free(out_path);
+        entry_list_free(&list);
+        return 0;
+    }
+
+    fprintf(stderr, "%sError:%s Not a regular file or folder: %s\n", C_RED, C_RESET, target_path);
+    return 2;
+}
+
+/* ---------------------------------------------------------------------------
+ * Verify from a .sha256 checksum file mode (-c / --check)
+ * --------------------------------------------------------------------------- */
+typedef struct {
+    Entry entry;
+    uint8_t expected[HASH_BIN_LEN];
+    bool missing;
+} CheckItem;
+
+static ptrdiff_t read_line_alloc(char **buf, size_t *cap, FILE *fp) {
+    if (!*buf || *cap == 0) {
+        *cap = 256;
+        *buf = xmalloc(*cap);
+    }
+    size_t len = 0;
+    for (;;) {
+        int c = fgetc(fp);
+        if (c == EOF) {
+            if (len == 0) return -1;
+            break;
+        }
+        if (len + 2 > *cap) {
+            *cap *= 2;
+            *buf = xrealloc(*buf, *cap);
+        }
+        (*buf)[len++] = (char)c;
+        if (c == '\n') break;
+    }
+    (*buf)[len] = '\0';
+    return (ptrdiff_t)len;
+}
+
+static bool is_abs_path(const char *p) {
+#if defined(_WIN32)
+    return is_sep(p[0]) || (p[0] != '\0' && p[1] == ':' && is_sep(p[2]));
+#else
+    return p[0] == '/';
+#endif
+}
+
+static int run_check_manifest_mode(const char *manifest_path, bool quiet, int num_jobs) {
+    FILE *fp = utf8_fopen(manifest_path, "rb");
+    if (!fp) {
+        fprintf(stderr, "%sError:%s Cannot open checksum file: %s (%s)\n",
+                C_RED, C_RESET, manifest_path, strerror(errno));
+        return 2;
+    }
+
+    char *base_dir = path_dirname(manifest_path);
+    CheckItem *items = NULL;
+    size_t count = 0, cap = 0;
+
+    char *line = NULL;
+    size_t line_cap = 0;
+    ptrdiff_t line_len;
+    size_t line_no = 0;
+
+    while ((line_len = read_line_alloc(&line, &line_cap, fp)) != -1) {
+        line_no++;
+        while (line_len > 0 && (line[line_len - 1] == '\n' || line[line_len - 1] == '\r')) {
+            line[--line_len] = '\0';
+        }
+        if (line_len == 0 || line[0] == '#') continue;
+
+        const char *p = line;
+        bool escaped = false;
+        if (p[0] == '\\') {
+            escaped = true;
+            p++;
+            line_len--;
+        }
+
+        if (line_len < HASH_HEX_LEN + 3 ||
+            p[HASH_HEX_LEN] != ' ' ||
+            (p[HASH_HEX_LEN + 1] != ' ' && p[HASH_HEX_LEN + 1] != '*')) {
+            fprintf(stderr, "%sError:%s Invalid SHA-256 format in %s at line %zu\n",
+                    C_RED, C_RESET, manifest_path, line_no);
+            free(line);
+            fclose(fp);
+            free(base_dir);
+            for (size_t k = 0; k < count; k++) {
+                free(items[k].entry.relpath);
+                free(items[k].entry.fullpath);
+            }
+            free(items);
+            return 2;
+        }
+
+        uint8_t exp[HASH_BIN_LEN];
+        if (!hex_to_bytes(p, exp)) {
+            fprintf(stderr, "%sError:%s Invalid SHA-256 hex in %s at line %zu\n",
+                    C_RED, C_RESET, manifest_path, line_no);
+            free(line);
+            fclose(fp);
+            free(base_dir);
+            for (size_t k = 0; k < count; k++) {
+                free(items[k].entry.relpath);
+                free(items[k].entry.fullpath);
+            }
+            free(items);
+            return 2;
+        }
+
+        const char *raw_path = p + HASH_HEX_LEN + 2;
+        char *disp_path;
+        if (escaped) {
+            size_t rlen = strlen(raw_path);
+            disp_path = xmalloc(rlen + 1);
+            size_t w = 0;
+            for (size_t r = 0; r < rlen; r++) {
+                if (raw_path[r] == '\\' && raw_path[r + 1] == '\\') {
+                    disp_path[w++] = '\\';
+                    r++;
+                } else {
+                    disp_path[w++] = raw_path[r];
+                }
+            }
+            disp_path[w] = '\0';
+        } else {
+            disp_path = xstrdup(raw_path);
+        }
+
+        char *full_path = is_abs_path(disp_path)
+            ? xstrdup(disp_path)
+            : join_path(base_dir, disp_path);
+
+        if (count == cap) {
+            cap = cap ? cap * 2 : 64;
+            items = xrealloc(items, cap * sizeof(CheckItem));
+        }
+        CheckItem *ci = &items[count++];
+        memset(ci, 0, sizeof(*ci));
+        ci->entry.type = 'F';
+        ci->entry.relpath = disp_path;
+        ci->entry.fullpath = full_path;
+        memcpy(ci->expected, exp, HASH_BIN_LEN);
+
+        PathStat st;
+        if (!query_path_stat(full_path, &st) || !st.is_reg) {
+            ci->missing = true;
+        } else {
+            ci->entry.size = st.size;
+        }
+    }
+
+    free(line);
+    fclose(fp);
+    free(base_dir);
+
+    if (count == 0) {
+        fprintf(stderr, "%sError:%s No checksum entries found in %s\n", C_RED, C_RESET, manifest_path);
+        free(items);
+        return 2;
+    }
+
+    HashTask *tasks = xmalloc(count * sizeof(HashTask));
+    size_t tcount = 0;
+    uint64_t total_bytes = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!items[i].missing) {
+            tasks[tcount++] = (HashTask){ .entry = &items[i].entry, .copy_to = NULL };
+            total_bytes += items[i].entry.size;
+        }
+    }
+
+    Progress prog;
+    progress_start(&prog, total_bytes, tcount, tcount > 1, quiet);
+    char *err_path = NULL;
+    os_err_t rc = run_hash_pool(tasks, tcount, num_jobs, &prog, &err_path);
+    progress_stop(&prog);
+    free(tasks);
+
+    if (rc != OS_ERR_OK) {
+        char errbuf[256];
+        fprintf(stderr, "%sError:%s Failed to read %s: %s\n",
+                C_RED, C_RESET, err_path, os_strerror_buf(rc, errbuf, sizeof(errbuf)));
+        free(err_path);
+        for (size_t k = 0; k < count; k++) {
+            free(items[k].entry.relpath);
+            free(items[k].entry.fullpath);
+        }
+        free(items);
+        return 2;
+    }
+
+    size_t mism_count = 0, miss_count = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (items[i].missing) {
+            miss_count++;
+        } else if (memcmp(items[i].entry.hash, items[i].expected, HASH_BIN_LEN) != 0) {
+            mism_count++;
+        }
+    }
+
+    char stats[96];
+    format_stats(a_u64_load(&prog.bytes_done), prog.elapsed, stats, sizeof(stats));
+
+    int exit_code = 0;
+    if (mism_count == 0 && miss_count == 0) {
+        if (count == 1) {
+            char hex[HASH_HEX_LEN + 1];
+            bytes_to_hex(items[0].entry.hash, hex);
+            printf("%sSHA-256:%s %s  %s(%s)%s\n", C_BOLD, C_RESET, hex, C_DIM, items[0].entry.relpath, C_RESET);
+            printf("%s%s✓ MATCH%s — SHA-256 checksum matches %s. %s(%s)%s\n",
+                   C_GREEN, C_BOLD, C_RESET, manifest_path, C_DIM, stats, C_RESET);
+        } else {
+            printf("%s%s✓ MATCH%s — All %zu %s match %s. %s(%s)%s\n",
+                   C_GREEN, C_BOLD, C_RESET, count, file_word(count), manifest_path, C_DIM, stats, C_RESET);
+        }
+        exit_code = 0;
+    } else {
+        if (mism_count > 0) {
+            printf("%s%sMismatched (%zu):%s\n", C_BOLD, C_RED, mism_count, C_RESET);
+            for (size_t i = 0; i < count; i++) {
+                if (!items[i].missing && memcmp(items[i].entry.hash, items[i].expected, HASH_BIN_LEN) != 0) {
+                    char exp_hex[HASH_HEX_LEN + 1], act_hex[HASH_HEX_LEN + 1];
+                    bytes_to_hex(items[i].expected, exp_hex);
+                    bytes_to_hex(items[i].entry.hash, act_hex);
+                    printf("  %s✗%s %s\n", C_RED, C_RESET, items[i].entry.relpath);
+                    printf("    %sexpected:%s %s\n", C_DIM, C_RESET, exp_hex);
+                    printf("    %sactual:%s   %s\n", C_DIM, C_RESET, act_hex);
+                }
+            }
+        }
+        if (miss_count > 0) {
+            printf("%s%s%sMissing (%zu):%s\n", mism_count ? "\n" : "", C_BOLD, C_YELLOW, miss_count, C_RESET);
+            for (size_t i = 0; i < count; i++) {
+                if (items[i].missing) {
+                    printf("  %s-%s %s\n", C_YELLOW, C_RESET, items[i].entry.relpath);
+                }
+            }
+        }
+
+        char summary[128] = "";
+        size_t pos = 0;
+        if (mism_count > 0) pos += (size_t)snprintf(summary + pos, sizeof(summary) - pos, "%zu mismatched", mism_count);
+        if (miss_count > 0) (void)snprintf(summary + pos, sizeof(summary) - pos, "%s%zu missing", pos ? ", " : "", miss_count);
+
+        if (tcount > 0) {
+            printf("\n%s%s✗ MISMATCH%s — Verification failed (%s). %s(%s)%s\n",
+                   C_RED, C_BOLD, C_RESET, summary, C_DIM, stats, C_RESET);
+        } else {
+            printf("\n%s%s✗ MISMATCH%s — Verification failed (%s).\n",
+                   C_RED, C_BOLD, C_RESET, summary);
+        }
+        exit_code = 1;
+    }
+
+    for (size_t k = 0; k < count; k++) {
+        free(items[k].entry.relpath);
+        free(items[k].entry.fullpath);
+    }
+    free(items);
+    return exit_code;
+}
+
+static int get_cpu_count(void) {
+#if defined(_WIN32)
+    DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (cpus == 0) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        cpus = si.dwNumberOfProcessors;
+    }
+    return (cpus > 0 && cpus <= MAX_THREADS) ? (int)cpus : 8;
+#else
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    return (cpus > 0 && cpus <= MAX_THREADS) ? (int)cpus : 8;
+#endif
+}
+
+int main(int argc, char **argv) {
+    init_colors();
+    sha256_global_init();
+
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    int wargc = 0;
+    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (!wargv || wargc <= 0) {
+        fprintf(stderr, "%sError:%s Failed to parse command line\n", C_RED, C_RESET);
+        return 2;
+    }
+    char **u8_argv = xmalloc((size_t)wargc * sizeof(char *));
+    for (int i = 0; i < wargc; i++) {
+        u8_argv[i] = wide_to_utf8(wargv[i]);
+    }
+    LocalFree(wargv);
+    argc = wargc;
+    argv = u8_argv;
+#endif
+
+    bool generate_mode = false;
+    bool check_mode = false;
+    bool ignore_junk = true;
+    bool full_hash = false;
+    bool quiet = false;
+    int num_jobs = get_cpu_count();
+
+    const char **pos = xmalloc((size_t)(argc > 0 ? argc : 1) * sizeof(const char *));
+    int pos_count = 0;
+    bool end_opts = false;
+    int exit_code = 0;
+
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = true;
+            continue;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
+                usage(stdout);
+                exit_code = 0;
+                goto cleanup;
+            } else if (strcmp(arg, "-V") == 0 || strcmp(arg, "--version") == 0) {
+                printf("checkfile %s\n", CHECKFILE_VERSION);
+                exit_code = 0;
+                goto cleanup;
+            } else if (strcmp(arg, "-g") == 0 || strcmp(arg, "--generate") == 0) {
+                generate_mode = true;
+            } else if (strcmp(arg, "-c") == 0 || strcmp(arg, "--check") == 0) {
+                check_mode = true;
+            } else if (strcmp(arg, "-a") == 0 || strcmp(arg, "--all") == 0) {
+                ignore_junk = false;
+            } else if (strcmp(arg, "-i") == 0 || strcmp(arg, "--ignore-ds-store") == 0) {
+                ignore_junk = true;
+            } else if (strcmp(arg, "-f") == 0 || strcmp(arg, "--full") == 0) {
+                full_hash = true;
+            } else if (strcmp(arg, "-q") == 0 || strcmp(arg, "--quiet") == 0) {
+                quiet = true;
+            } else if (strcmp(arg, "-j") == 0 || strcmp(arg, "--jobs") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "%sError:%s %s requires a number\n", C_RED, C_RESET, arg);
+                    exit_code = 2;
+                    goto cleanup;
+                }
+                char *endp = NULL;
+                long v = strtol(argv[++i], &endp, 10);
+                if (!endp || *endp != '\0' || v < 1 || v > MAX_THREADS) {
+                    fprintf(stderr, "%sError:%s Invalid thread count: %s (use 1-%d)\n",
+                            C_RED, C_RESET, argv[i], MAX_THREADS);
+                    exit_code = 2;
+                    goto cleanup;
+                }
+                num_jobs = (int)v;
+            } else {
+                fprintf(stderr, "%sError:%s Unknown option: %s\n", C_RED, C_RESET, arg);
+                usage(stderr);
+                exit_code = 2;
+                goto cleanup;
+            }
+        } else {
+            pos[pos_count++] = arg;
+        }
+    }
+
+    if (generate_mode && check_mode) {
+        fprintf(stderr, "%sError:%s Cannot use -g and -c together.\n", C_RED, C_RESET);
+        exit_code = 2;
+        goto cleanup;
+    }
+
+    if (generate_mode) {
+        if (pos_count < 1) {
+            usage(stderr);
+            exit_code = 2;
+            goto cleanup;
+        }
+        for (int i = 0; i < pos_count; i++) {
+            int rc = run_generate_one(pos[i], ignore_junk, quiet, num_jobs);
+            if (rc != 0) exit_code = rc;
+        }
+        goto cleanup;
+    }
+
+    if (check_mode) {
+        if (pos_count != 1) {
+            usage(stderr);
+            exit_code = 2;
+            goto cleanup;
+        }
+        exit_code = run_check_manifest_mode(pos[0], quiet, num_jobs);
+        goto cleanup;
+    }
+
+    if (pos_count != 2) {
+        usage(stderr);
+        exit_code = 2;
+        goto cleanup;
+    }
+
+    PathStat src_st;
+    if (!query_path_stat(pos[0], &src_st)) {
+        fprintf(stderr, "%sError:%s Source not found: %s\n", C_RED, C_RESET, pos[0]);
+        exit_code = 2;
+        goto cleanup;
+    }
+
+    if (src_st.is_dir) {
+        exit_code = run_folder_mode(pos[0], pos[1], ignore_junk, full_hash, quiet, num_jobs);
+    } else {
+        exit_code = run_file_mode(pos[0], pos[1], full_hash, quiet);
+    }
+
+cleanup:
+    free(pos);
+#if defined(_WIN32)
+    for (int i = 0; i < argc; i++) free(u8_argv[i]);
+    free(u8_argv);
+    if (g_bcrypt_alg) {
+        BCryptCloseAlgorithmProvider(g_bcrypt_alg, 0);
+        g_bcrypt_alg = NULL;
+    }
+#endif
+    return exit_code;
+}

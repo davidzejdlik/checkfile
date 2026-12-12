@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.16)
+project(checkfile VERSION 1.0.0 LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+add_executable(checkfile src/checkfile.c)
+
+if(WIN32)
+  if(MSVC)
+    target_compile_options(checkfile PRIVATE /O2 /W4 /utf-8)
+  else()
+    target_compile_options(checkfile PRIVATE -O3 -Wall -Wextra)
+  endif()
+  target_link_libraries(checkfile PRIVATE bcrypt shell32)
+elseif(APPLE)
+  target_compile_options(checkfile PRIVATE -O3 -Wall -Wextra -Wno-deprecated-declarations)
+  find_package(Threads REQUIRED)
+  target_link_libraries(checkfile PRIVATE Threads::Threads)
+else()
+  target_compile_options(checkfile PRIVATE -O3 -Wall -Wextra)
+  find_package(Threads REQUIRED)
+  find_package(OpenSSL REQUIRED)
+  target_link_libraries(checkfile PRIVATE Threads::Threads OpenSSL::Crypto)
+endif()
+
+include(GNUInstallDirs)
+install(TARGETS checkfile RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

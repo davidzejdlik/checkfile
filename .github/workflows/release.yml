@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build universal binary (arm64 + x86_64)
+        run: |
+          make universal
+          mkdir -p dist
+          mv checkfile dist/checkfile-macos-universal
+          (cd dist && shasum -a 256 checkfile-macos-universal > checkfile-macos-universal.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSL dev headers
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - name: Build x64 binary
+        run: |
+          make CFLAGS="-O3 -Wall -Wextra" PLATFORM_CFLAGS=""
+          mkdir -p dist
+          mv checkfile dist/checkfile-linux-x64
+          (cd dist && sha256sum checkfile-linux-x64 > checkfile-linux-x64.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+
+  build-windows:
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            asset: checkfile-windows-x64.exe
+          - arch: arm64
+            asset: checkfile-windows-arm64.exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup MSVC (${{ matrix.arch }})
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Build ${{ matrix.asset }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $out = "dist/${{ matrix.asset }}"
+          cl.exe /nologo /O2 /W4 /utf-8 src\checkfile.c /Fe:$out /link bcrypt.lib shell32.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -Algorithm SHA256 $out).Hash.ToLower()
+          "$hash  ${{ matrix.asset }}" | Set-Content -NoNewline "$out.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-${{ matrix.arch }}
+          path: dist/*
+
+  publish:
+    needs: [ build-macos, build-linux, build-windows ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*
