@@ -32,6 +32,7 @@
 #  include <dirent.h>
 #  include <fcntl.h>
 #  include <pthread.h>
+#  include <signal.h>
 #  include <stdatomic.h>
 #  include <sys/ioctl.h>
 #  include <sys/stat.h>
@@ -41,6 +42,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -49,7 +51,7 @@
 #include <time.h>
 
 #ifndef CHECKFILE_VERSION
-#  define CHECKFILE_VERSION "1.1.0"
+#  define CHECKFILE_VERSION "1.1.1"
 #endif
 #define CHECKFILE_REPO "davidzejdlik/checkfile"
 #define HASH_BIN_LEN 32
@@ -880,6 +882,7 @@ typedef struct {
     bool show_bar;
     bool active;
     bool bar_drawn;
+    bool cursor_hidden;
     double start_time;
     double elapsed;
 
@@ -888,6 +891,88 @@ typedef struct {
     os_cond_t cv;
     bool stop_flag;
 } Progress;
+
+#if defined(_WIN32)
+static volatile LONG g_progress_cursor_hidden = 0;
+
+static void write_stderr_all(const char *data, size_t len) {
+    if (len > 0) {
+        fwrite(data, 1, len, stderr);
+        fflush(stderr);
+    }
+}
+
+static BOOL WINAPI win_ctrl_handler(DWORD ctrl_type) {
+    (void)ctrl_type;
+    if (InterlockedCompareExchange(&g_progress_cursor_hidden, 0, 1) == 1) {
+        HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
+        if (hErr && hErr != INVALID_HANDLE_VALUE) {
+            static const char seq[] = "\r\033[J\033[?7h\033[?25h";
+            DWORD written = 0;
+            WriteFile(hErr, seq, (DWORD)(sizeof(seq) - 1), &written, NULL);
+        }
+    }
+    return FALSE;
+}
+#else
+static volatile sig_atomic_t g_progress_cursor_hidden = 0;
+static struct sigaction g_prev_sigint;
+static struct sigaction g_prev_sigterm;
+static bool g_sig_handlers_installed = false;
+
+static void write_stderr_all(const char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(STDERR_FILENO, data + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+static void posix_progress_sig_handler(int sig) {
+    if (g_progress_cursor_hidden) {
+        g_progress_cursor_hidden = 0;
+        static const char seq[] = "\r\033[J\033[?7h\033[?25h";
+        write_stderr_all(seq, sizeof(seq) - 1);
+    }
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, NULL);
+    raise(sig);
+}
+#endif
+
+static void buf_append_str(char *buf, size_t cap, size_t *pos, const char *s, size_t slen) {
+    if (*pos >= cap - 1) return;
+    size_t avail = cap - 1 - *pos;
+    size_t n = slen < avail ? slen : avail;
+    memcpy(buf + *pos, s, n);
+    *pos += n;
+    buf[*pos] = '\0';
+}
+
+#define buf_append_lit(buf, cap, pos, lit) \
+    buf_append_str((buf), (cap), (pos), (lit), sizeof(lit) - 1)
+
+static void buf_append_fmt(char *buf, size_t cap, size_t *pos, const char *fmt, ...) {
+    if (*pos >= cap - 1) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t add = (size_t)n;
+        size_t avail = cap - 1 - *pos;
+        *pos += (add < avail) ? add : avail;
+    }
+}
 
 static int get_terminal_width(void) {
 #if defined(_WIN32)
@@ -944,7 +1029,29 @@ static size_t calc_progress_text_cols(size_t pct_len,
 static void render_progress_frame(Progress *p, double speed_bps) {
     int term_cols = get_terminal_width();
     int max_cols = term_cols - 1;
-    if (max_cols < 12) return;
+
+    char frame[1024];
+    size_t fpos = 0;
+    frame[0] = '\0';
+
+    if (!p->cursor_hidden) {
+        buf_append_lit(frame, sizeof(frame), &fpos, "\033[?25l");
+        p->cursor_hidden = true;
+#if defined(_WIN32)
+        InterlockedExchange(&g_progress_cursor_hidden, 1);
+#else
+        g_progress_cursor_hidden = 1;
+#endif
+    }
+
+    /* Return to column 0 and clear to end of display (wipes any shrink-wrapped rows below) */
+    buf_append_lit(frame, sizeof(frame), &fpos, "\r\033[J");
+
+    if (max_cols < 5) {
+        write_stderr_all(frame, fpos);
+        p->bar_drawn = true;
+        return;
+    }
 
     uint64_t done = a_u64_load(&p->bytes_done);
     size_t fdone = a_sz_load(&p->files_done);
@@ -996,27 +1103,28 @@ static void render_progress_frame(Progress *p, double speed_bps) {
 
     size_t text_cols = calc_progress_text_cols(
         pct_len, show_bytes, bytes_len, show_spd, spd_len, show_files, files_len, show_eta, eta_len);
-    int bar_w = (int)max_cols - (int)text_cols - 1;
+    int bar_w = max_cols - (int)text_cols - 1;
 
     if (bar_w < 8 && show_eta) {
         show_eta = false;
         text_cols = calc_progress_text_cols(
             pct_len, show_bytes, bytes_len, show_spd, spd_len, show_files, files_len, show_eta, eta_len);
-        bar_w = (int)max_cols - (int)text_cols - 1;
+        bar_w = max_cols - (int)text_cols - 1;
     }
     if (bar_w < 8 && show_files) {
         show_files = false;
         text_cols = calc_progress_text_cols(
             pct_len, show_bytes, bytes_len, show_spd, spd_len, show_files, files_len, show_eta, eta_len);
-        bar_w = (int)max_cols - (int)text_cols - 1;
+        bar_w = max_cols - (int)text_cols - 1;
+    }
+    if (bar_w < 8 && show_bytes) {
+        show_bytes = false;
+        text_cols = calc_progress_text_cols(
+            pct_len, show_bytes, bytes_len, show_spd, spd_len, show_files, files_len, show_eta, eta_len);
+        bar_w = max_cols - (int)text_cols - 1;
     }
     if (bar_w < 8) {
         bar_w = 0;
-        if ((int)text_cols > max_cols && show_bytes) {
-            show_bytes = false;
-            text_cols = calc_progress_text_cols(
-                pct_len, show_bytes, bytes_len, show_spd, spd_len, show_files, files_len, show_eta, eta_len);
-        }
         if ((int)text_cols > max_cols && show_spd) {
             show_spd = false;
         }
@@ -1024,7 +1132,9 @@ static void render_progress_frame(Progress *p, double speed_bps) {
         bar_w = BAR_WIDTH;
     }
 
-    fprintf(stderr, "\r\033[2K");
+    /* Disable DECAWM auto-wrap during line write, then park cursor at col 0 and re-enable it */
+    buf_append_lit(frame, sizeof(frame), &fpos, "\033[?7l");
+
     if (bar_w > 0) {
         int filled = (int)(frac * bar_w + 0.5);
         if (filled > bar_w) filled = bar_w;
@@ -1043,17 +1153,18 @@ static void render_progress_frame(Progress *p, double speed_bps) {
         }
         bar_empty[ep] = '\0';
 
-        fprintf(stderr, "%s%s%s%s%s%s ",
-                E_CYAN, bar_filled, E_RESET, E_DIM, bar_empty, E_RESET);
+        buf_append_fmt(frame, sizeof(frame), &fpos, "%s%s%s%s%s%s ",
+                       E_CYAN, bar_filled, E_RESET, E_DIM, bar_empty, E_RESET);
     }
 
-    fprintf(stderr, "%s%s%s", E_BOLD, pct_s, E_RESET);
-    if (show_bytes) fprintf(stderr, " · %s", bytes_s);
-    if (show_spd)   fprintf(stderr, " · %s%s%s", E_BOLD, spd_s, E_RESET);
-    if (show_files) fprintf(stderr, " · %s%s%s", E_DIM, files_s, E_RESET);
-    if (show_eta)   fprintf(stderr, " · %s%s%s", E_DIM, eta_s, E_RESET);
+    buf_append_fmt(frame, sizeof(frame), &fpos, "%s%s%s", E_BOLD, pct_s, E_RESET);
+    if (show_bytes) buf_append_fmt(frame, sizeof(frame), &fpos, " · %s", bytes_s);
+    if (show_spd)   buf_append_fmt(frame, sizeof(frame), &fpos, " · %s%s%s", E_BOLD, spd_s, E_RESET);
+    if (show_files) buf_append_fmt(frame, sizeof(frame), &fpos, " · %s%s%s", E_DIM, files_s, E_RESET);
+    if (show_eta)   buf_append_fmt(frame, sizeof(frame), &fpos, " · %s%s%s", E_DIM, eta_s, E_RESET);
 
-    fflush(stderr);
+    buf_append_lit(frame, sizeof(frame), &fpos, "\r\033[?7h");
+    write_stderr_all(frame, fpos);
     p->bar_drawn = true;
 }
 
@@ -1128,6 +1239,18 @@ static void progress_start(Progress *p, uint64_t total_bytes, size_t total_files
     p->start_time = now_sec();
 
     if (p->show_bar) {
+#if defined(_WIN32)
+        SetConsoleCtrlHandler(win_ctrl_handler, TRUE);
+#else
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = posix_progress_sig_handler;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGINT, &sa, &g_prev_sigint) == 0 &&
+            sigaction(SIGTERM, &sa, &g_prev_sigterm) == 0) {
+            g_sig_handlers_installed = true;
+        }
+#endif
         os_mutex_init(&p->mu);
         os_cond_init(&p->cv);
         p->stop_flag = false;
@@ -1161,11 +1284,28 @@ static void progress_stop(Progress *p) {
         os_cond_destroy(&p->cv);
         os_mutex_destroy(&p->mu);
         p->active = false;
-        if (p->bar_drawn) {
-            fprintf(stderr, "\r\033[2K");
-            fflush(stderr);
+        if (p->bar_drawn || p->cursor_hidden) {
+            static const char restore_seq[] = "\r\033[J\033[?7h\033[?25h";
+            write_stderr_all(restore_seq, sizeof(restore_seq) - 1);
+#if defined(_WIN32)
+            InterlockedExchange(&g_progress_cursor_hidden, 0);
+#else
+            g_progress_cursor_hidden = 0;
+#endif
+            p->cursor_hidden = false;
             p->bar_drawn = false;
         }
+    }
+    if (p->show_bar) {
+#if defined(_WIN32)
+        SetConsoleCtrlHandler(win_ctrl_handler, FALSE);
+#else
+        if (g_sig_handlers_installed) {
+            sigaction(SIGINT, &g_prev_sigint, NULL);
+            sigaction(SIGTERM, &g_prev_sigterm, NULL);
+            g_sig_handlers_installed = false;
+        }
+#endif
     }
 }
 

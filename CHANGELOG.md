@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.1 — 2026-12-12
+
+### Fixes
+- **Live-resize & narrow-terminal progress bar fix**: Anchors the cursor at column 0 (`\r`) between draws, clears overflow rows with `\r\033[J` (Erase in Display) instead of single-row `\033[2K`, brackets writes with `DECAWM` auto-wrap disable/enable (`\033[?7l` ... `\033[?7h`) inside one atomic syscall/buffer, and hides/restores the cursor cleanly on completion or `SIGINT`/`SIGTERM`/Ctrl-C. Eliminates stacked lines and visual debris when dragging a terminal window narrower/wider mid-run.
+
 ## v1.1.0 — 2026-12-12
 
 ### Fixes & Improvements
