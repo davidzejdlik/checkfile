@@ -25,6 +25,11 @@
 #    define _DARWIN_C_SOURCE
 #    include <CommonCrypto/CommonDigest.h>
 #    include <mach-o/dyld.h>
+#    include <sys/attr.h>
+#    include <sys/vnode.h>
+#    if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+#      include <arm_neon.h>
+#    endif
 #  else
 #    define _POSIX_C_SOURCE 200809L
 #    include <openssl/evp.h>
@@ -50,14 +55,28 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#  define CHECKFILE_HAVE_X86_SHANI 1
+#  if defined(_MSC_VER)
+#    include <intrin.h>
+#    include <immintrin.h>
+#    define SHANI_TARGET_ATTR
+#  else
+#    include <cpuid.h>
+#    include <immintrin.h>
+#    define SHANI_TARGET_ATTR __attribute__((target("sha,sse4.1")))
+#  endif
+#endif
+
 #ifndef CHECKFILE_VERSION
-#  define CHECKFILE_VERSION "1.1.1"
+#  define CHECKFILE_VERSION "1.2.0"
 #endif
 #define CHECKFILE_REPO "davidzejdlik/checkfile"
 #define HASH_BIN_LEN 32
 #define HASH_HEX_LEN 64
-#define READ_BUF_SIZE (1024 * 1024) /* 1 MiB per worker thread */
+#define READ_BUF_SIZE (256 * 1024) /* 256 KiB per worker stream (L2 cache-friendly) */
 #define MAX_THREADS 32
+#define MAX_CACHED_DIR_FDS 48
 #define BAR_WIDTH 24
 
 /* ---------------------------------------------------------------------------
@@ -76,6 +95,12 @@ typedef volatile LONG   atomic_i32_t;
 static inline void a_u64_init(atomic_u64_t *v, uint64_t x) { *v = (LONG64)x; }
 static inline uint64_t a_u64_load(atomic_u64_t *v) { return (uint64_t)InterlockedCompareExchange64(v, 0, 0); }
 static inline void a_u64_add(atomic_u64_t *v, uint64_t d) { InterlockedAdd64(v, (LONG64)d); }
+static inline bool a_u64_cas(atomic_u64_t *v, uint64_t *expected, uint64_t desired) {
+    LONG64 prev = InterlockedCompareExchange64(v, (LONG64)desired, (LONG64)*expected);
+    if (prev == (LONG64)*expected) return true;
+    *expected = (uint64_t)prev;
+    return false;
+}
 
 static inline void a_sz_init(atomic_sz_t *v, size_t x) { *v = (LONG64)x; }
 static inline size_t a_sz_load(atomic_sz_t *v) { return (size_t)InterlockedCompareExchange64(v, 0, 0); }
@@ -145,6 +170,15 @@ typedef atomic_int           atomic_i32_t;
 static inline void a_u64_init(atomic_u64_t *v, uint64_t x) { atomic_init(v, x); }
 static inline uint64_t a_u64_load(atomic_u64_t *v) { return atomic_load_explicit(v, memory_order_relaxed); }
 static inline void a_u64_add(atomic_u64_t *v, uint64_t d) { atomic_fetch_add_explicit(v, d, memory_order_relaxed); }
+static inline bool a_u64_cas(atomic_u64_t *v, uint64_t *expected, uint64_t desired) {
+    uint_fast64_t exp = (uint_fast64_t)*expected;
+    if (atomic_compare_exchange_weak_explicit(v, &exp, (uint_fast64_t)desired,
+                                              memory_order_acq_rel, memory_order_acquire)) {
+        return true;
+    }
+    *expected = (uint64_t)exp;
+    return false;
+}
 
 static inline void a_sz_init(atomic_sz_t *v, size_t x) { atomic_init(v, x); }
 static inline size_t a_sz_load(atomic_sz_t *v) { return atomic_load_explicit(v, memory_order_relaxed); }
@@ -336,14 +370,308 @@ static double now_sec(void) {
 }
 
 /* ---------------------------------------------------------------------------
- * Hardware-accelerated SHA-256 abstraction
+ * Hardware-accelerated SHA-256 constants & intrinsics helpers
  * --------------------------------------------------------------------------- */
+#if (defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)) || defined(CHECKFILE_HAVE_X86_SHANI)
+static const uint32_t SHA256_K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+    0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+    0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+static void sha256_iv_init(uint32_t st[8]) {
+    st[0] = 0x6a09e667u; st[1] = 0xbb67ae85u; st[2] = 0x3c6ef372u; st[3] = 0xa54ff53au;
+    st[4] = 0x510e527fu; st[5] = 0x9b05688cu; st[6] = 0x1f83d9abu; st[7] = 0x5be0cd19u;
+}
+#endif
+
+#ifdef CHECKFILE_HAVE_X86_SHANI
+static bool g_has_shani = false;
+
+static void detect_x86_shani(void) {
+#if defined(_MSC_VER)
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 0);
+    if (regs[0] < 7) {
+        g_has_shani = false;
+        return;
+    }
+    __cpuid(regs, 1);
+    bool has_ssse3 = (regs[2] & (1 << 9)) != 0;
+    bool has_sse41 = (regs[2] & (1 << 19)) != 0;
+    __cpuidex(regs, 7, 0);
+    bool has_sha = (regs[1] & (1 << 29)) != 0;
+    g_has_shani = has_ssse3 && has_sse41 && has_sha;
+#else
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_max(0, NULL) < 7) {
+        g_has_shani = false;
+        return;
+    }
+    __cpuid(1, eax, ebx, ecx, edx);
+    bool has_ssse3 = (ecx & (1u << 9)) != 0;
+    bool has_sse41 = (ecx & (1u << 19)) != 0;
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    bool has_sha = (ebx & (1u << 29)) != 0;
+    g_has_shani = has_ssse3 && has_sse41 && has_sha;
+#endif
+}
+
+SHANI_TARGET_ATTR static void sha256_shani_x1(const uint8_t *data, size_t nblocks, uint32_t state[8]) {
+    if (nblocks == 0) return;
+    const __m128i shuf = _mm_set_epi64x((long long)0x0c0d0e0f08090a0bULL,
+                                        (long long)0x0405060700010203ULL);
+    __m128i t0 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(state + 0)), 0xB1); /* [B, A, D, C] */
+    __m128i t1 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(state + 4)), 0xB1); /* [F, E, H, G] */
+    __m128i state0 = _mm_blend_epi16(t1, _mm_shuffle_epi32(t0, 0x4E), 0xF0); /* [F, E, B, A] */
+    __m128i state1 = _mm_blend_epi16(_mm_alignr_epi8(t0, t1, 8), t0, 0xF0);     /* [H, G, D, C] */
+
+    for (size_t b = 0; b < nblocks; b++, data += 64) {
+        __m128i abef_save = state0;
+        __m128i cdgh_save = state1;
+
+        __m128i msg0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(data + 0)), shuf);
+        __m128i msg1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(data + 16)), shuf);
+        __m128i msg2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(data + 32)), shuf);
+        __m128i msg3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(data + 48)), shuf);
+
+#define SHANI_RND4(m, kptr) do { \
+    __m128i wk_ = _mm_add_epi32((m), _mm_loadu_si128((const __m128i *)(kptr))); \
+    state1 = _mm_sha256rnds2_epu32(state1, state0, wk_); \
+    wk_ = _mm_shuffle_epi32(wk_, 0x0E); \
+    state0 = _mm_sha256rnds2_epu32(state0, state1, wk_); \
+} while (0)
+
+        /* Rounds 0..3 */
+        SHANI_RND4(msg0, SHA256_K + 0);
+        msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+        /* Rounds 4..7 */
+        SHANI_RND4(msg1, SHA256_K + 4);
+        msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+        msg0 = _mm_sha256msg2_epu32(_mm_add_epi32(msg0, _mm_alignr_epi8(msg3, msg2, 4)), msg3);
+        /* Rounds 8..11 */
+        SHANI_RND4(msg2, SHA256_K + 8);
+        msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+        msg1 = _mm_sha256msg2_epu32(_mm_add_epi32(msg1, _mm_alignr_epi8(msg0, msg3, 4)), msg0);
+        /* Rounds 12..15 */
+        SHANI_RND4(msg3, SHA256_K + 12);
+        msg3 = _mm_sha256msg1_epu32(msg3, msg0);
+        msg2 = _mm_sha256msg2_epu32(_mm_add_epi32(msg2, _mm_alignr_epi8(msg1, msg0, 4)), msg1);
+        /* Rounds 16..19 */
+        SHANI_RND4(msg0, SHA256_K + 16);
+        msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+        msg3 = _mm_sha256msg2_epu32(_mm_add_epi32(msg3, _mm_alignr_epi8(msg2, msg1, 4)), msg2);
+        /* Rounds 20..23 */
+        SHANI_RND4(msg1, SHA256_K + 20);
+        msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+        msg0 = _mm_sha256msg2_epu32(_mm_add_epi32(msg0, _mm_alignr_epi8(msg3, msg2, 4)), msg3);
+        /* Rounds 24..27 */
+        SHANI_RND4(msg2, SHA256_K + 24);
+        msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+        msg1 = _mm_sha256msg2_epu32(_mm_add_epi32(msg1, _mm_alignr_epi8(msg0, msg3, 4)), msg0);
+        /* Rounds 28..31 */
+        SHANI_RND4(msg3, SHA256_K + 28);
+        msg3 = _mm_sha256msg1_epu32(msg3, msg0);
+        msg2 = _mm_sha256msg2_epu32(_mm_add_epi32(msg2, _mm_alignr_epi8(msg1, msg0, 4)), msg1);
+        /* Rounds 32..35 */
+        SHANI_RND4(msg0, SHA256_K + 32);
+        msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+        msg3 = _mm_sha256msg2_epu32(_mm_add_epi32(msg3, _mm_alignr_epi8(msg2, msg1, 4)), msg2);
+        /* Rounds 36..39 */
+        SHANI_RND4(msg1, SHA256_K + 36);
+        msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+        msg0 = _mm_sha256msg2_epu32(_mm_add_epi32(msg0, _mm_alignr_epi8(msg3, msg2, 4)), msg3);
+        /* Rounds 40..43 */
+        SHANI_RND4(msg2, SHA256_K + 40);
+        msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+        msg1 = _mm_sha256msg2_epu32(_mm_add_epi32(msg1, _mm_alignr_epi8(msg0, msg3, 4)), msg0);
+        /* Rounds 44..47 */
+        SHANI_RND4(msg3, SHA256_K + 44);
+        msg3 = _mm_sha256msg1_epu32(msg3, msg0);
+        msg2 = _mm_sha256msg2_epu32(_mm_add_epi32(msg2, _mm_alignr_epi8(msg1, msg0, 4)), msg1);
+        /* Rounds 48..51 */
+        SHANI_RND4(msg0, SHA256_K + 48);
+        msg3 = _mm_sha256msg2_epu32(_mm_add_epi32(msg3, _mm_alignr_epi8(msg2, msg1, 4)), msg2);
+        /* Rounds 52..63 */
+        SHANI_RND4(msg1, SHA256_K + 52);
+        SHANI_RND4(msg2, SHA256_K + 56);
+        SHANI_RND4(msg3, SHA256_K + 60);
+#undef SHANI_RND4
+
+        state0 = _mm_add_epi32(state0, abef_save);
+        state1 = _mm_add_epi32(state1, cdgh_save);
+    }
+
+    __m128i abef = _mm_shuffle_epi32(state0, 0x1B); /* [A, B, E, F] */
+    __m128i cdgh = _mm_shuffle_epi32(state1, 0x1B); /* [C, D, G, H] */
+    _mm_storeu_si128((__m128i *)(state + 0), _mm_unpacklo_epi64(abef, cdgh));
+    _mm_storeu_si128((__m128i *)(state + 4), _mm_unpackhi_epi64(abef, cdgh));
+}
+
+SHANI_TARGET_ATTR static void sha256_shani_x2(const uint8_t *da, const uint8_t *db,
+                                              size_t nblocks, uint32_t sa[8], uint32_t sb[8]) {
+    if (nblocks == 0) return;
+    const __m128i shuf = _mm_set_epi64x((long long)0x0c0d0e0f08090a0bULL,
+                                        (long long)0x0405060700010203ULL);
+
+    __m128i ta0 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(sa + 0)), 0xB1);
+    __m128i ta1 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(sa + 4)), 0xB1);
+    __m128i a0 = _mm_blend_epi16(ta1, _mm_shuffle_epi32(ta0, 0x4E), 0xF0);
+    __m128i a1 = _mm_blend_epi16(_mm_alignr_epi8(ta0, ta1, 8), ta0, 0xF0);
+
+    __m128i tb0 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(sb + 0)), 0xB1);
+    __m128i tb1 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(sb + 4)), 0xB1);
+    __m128i b0 = _mm_blend_epi16(tb1, _mm_shuffle_epi32(tb0, 0x4E), 0xF0);
+    __m128i b1 = _mm_blend_epi16(_mm_alignr_epi8(tb0, tb1, 8), tb0, 0xF0);
+
+    for (size_t i = 0; i < nblocks; i++, da += 64, db += 64) {
+        __m128i a0s = a0, a1s = a1, b0s = b0, b1s = b1;
+
+        __m128i ma0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(da + 0)), shuf);
+        __m128i mb0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(db + 0)), shuf);
+        __m128i ma1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(da + 16)), shuf);
+        __m128i mb1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(db + 16)), shuf);
+        __m128i ma2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(da + 32)), shuf);
+        __m128i mb2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(db + 32)), shuf);
+        __m128i ma3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(da + 48)), shuf);
+        __m128i mb3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(db + 48)), shuf);
+
+#define SHANI_RND4_X2(ma, mb, kptr) do { \
+    __m128i kv_ = _mm_loadu_si128((const __m128i *)(kptr)); \
+    __m128i wka_ = _mm_add_epi32((ma), kv_); \
+    __m128i wkb_ = _mm_add_epi32((mb), kv_); \
+    a1 = _mm_sha256rnds2_epu32(a1, a0, wka_); \
+    b1 = _mm_sha256rnds2_epu32(b1, b0, wkb_); \
+    wka_ = _mm_shuffle_epi32(wka_, 0x0E); \
+    wkb_ = _mm_shuffle_epi32(wkb_, 0x0E); \
+    a0 = _mm_sha256rnds2_epu32(a0, a1, wka_); \
+    b0 = _mm_sha256rnds2_epu32(b0, b1, wkb_); \
+} while (0)
+
+#define SHANI_MSG_STEP(m0, m1, m2, m3) do { \
+    (m1) = _mm_sha256msg1_epu32((m1), (m2)); \
+    (m0) = _mm_sha256msg2_epu32(_mm_add_epi32((m0), _mm_alignr_epi8((m3), (m2), 4)), (m3)); \
+} while (0)
+
+        SHANI_RND4_X2(ma0, mb0, SHA256_K + 0);
+        ma0 = _mm_sha256msg1_epu32(ma0, ma1);
+        mb0 = _mm_sha256msg1_epu32(mb0, mb1);
+
+        SHANI_RND4_X2(ma1, mb1, SHA256_K + 4);
+        SHANI_MSG_STEP(ma0, ma1, ma2, ma3);
+        SHANI_MSG_STEP(mb0, mb1, mb2, mb3);
+
+        SHANI_RND4_X2(ma2, mb2, SHA256_K + 8);
+        SHANI_MSG_STEP(ma1, ma2, ma3, ma0);
+        SHANI_MSG_STEP(mb1, mb2, mb3, mb0);
+
+        SHANI_RND4_X2(ma3, mb3, SHA256_K + 12);
+        SHANI_MSG_STEP(ma2, ma3, ma0, ma1);
+        SHANI_MSG_STEP(mb2, mb3, mb0, mb1);
+
+        SHANI_RND4_X2(ma0, mb0, SHA256_K + 16);
+        SHANI_MSG_STEP(ma3, ma0, ma1, ma2);
+        SHANI_MSG_STEP(mb3, mb0, mb1, mb2);
+
+        SHANI_RND4_X2(ma1, mb1, SHA256_K + 20);
+        SHANI_MSG_STEP(ma0, ma1, ma2, ma3);
+        SHANI_MSG_STEP(mb0, mb1, mb2, mb3);
+
+        SHANI_RND4_X2(ma2, mb2, SHA256_K + 24);
+        SHANI_MSG_STEP(ma1, ma2, ma3, ma0);
+        SHANI_MSG_STEP(mb1, mb2, mb3, mb0);
+
+        SHANI_RND4_X2(ma3, mb3, SHA256_K + 28);
+        SHANI_MSG_STEP(ma2, ma3, ma0, ma1);
+        SHANI_MSG_STEP(mb2, mb3, mb0, mb1);
+
+        SHANI_RND4_X2(ma0, mb0, SHA256_K + 32);
+        SHANI_MSG_STEP(ma3, ma0, ma1, ma2);
+        SHANI_MSG_STEP(mb3, mb0, mb1, mb2);
+
+        SHANI_RND4_X2(ma1, mb1, SHA256_K + 36);
+        SHANI_MSG_STEP(ma0, ma1, ma2, ma3);
+        SHANI_MSG_STEP(mb0, mb1, mb2, mb3);
+
+        SHANI_RND4_X2(ma2, mb2, SHA256_K + 40);
+        SHANI_MSG_STEP(ma1, ma2, ma3, ma0);
+        SHANI_MSG_STEP(mb1, mb2, mb3, mb0);
+
+        SHANI_RND4_X2(ma3, mb3, SHA256_K + 44);
+        SHANI_MSG_STEP(ma2, ma3, ma0, ma1);
+        SHANI_MSG_STEP(mb2, mb3, mb0, mb1);
+
+        SHANI_RND4_X2(ma0, mb0, SHA256_K + 48);
+        ma3 = _mm_sha256msg2_epu32(_mm_add_epi32(ma3, _mm_alignr_epi8(ma2, ma1, 4)), ma2);
+        mb3 = _mm_sha256msg2_epu32(_mm_add_epi32(mb3, _mm_alignr_epi8(mb2, mb1, 4)), mb2);
+
+        SHANI_RND4_X2(ma1, mb1, SHA256_K + 52);
+        SHANI_RND4_X2(ma2, mb2, SHA256_K + 56);
+        SHANI_RND4_X2(ma3, mb3, SHA256_K + 60);
+#undef SHANI_RND4_X2
+#undef SHANI_MSG_STEP
+
+        a0 = _mm_add_epi32(a0, a0s);
+        a1 = _mm_add_epi32(a1, a1s);
+        b0 = _mm_add_epi32(b0, b0s);
+        b1 = _mm_add_epi32(b1, b1s);
+    }
+
+    __m128i abefA = _mm_shuffle_epi32(a0, 0x1B);
+    __m128i cdghA = _mm_shuffle_epi32(a1, 0x1B);
+    _mm_storeu_si128((__m128i *)(sa + 0), _mm_unpacklo_epi64(abefA, cdghA));
+    _mm_storeu_si128((__m128i *)(sa + 4), _mm_unpackhi_epi64(abefA, cdghA));
+
+    __m128i abefB = _mm_shuffle_epi32(b0, 0x1B);
+    __m128i cdghB = _mm_shuffle_epi32(b1, 0x1B);
+    _mm_storeu_si128((__m128i *)(sb + 0), _mm_unpacklo_epi64(abefB, cdghB));
+    _mm_storeu_si128((__m128i *)(sb + 4), _mm_unpackhi_epi64(abefB, cdghB));
+}
+
+static void sha256_shani_final(uint32_t state[8], uint64_t total_bytes,
+                               const uint8_t *rem, size_t rem_len, uint8_t out_hash[HASH_BIN_LEN]) {
+    uint8_t pad[128];
+    memset(pad, 0, sizeof(pad));
+    if (rem_len > 0) {
+        memcpy(pad, rem, rem_len);
+    }
+    pad[rem_len] = 0x80;
+    size_t final_blocks = (rem_len + 1 + 8 <= 64) ? 1 : 2;
+    uint64_t bit_len = total_bytes * 8ULL;
+    size_t len_off = final_blocks * 64 - 8;
+    for (int i = 0; i < 8; i++) {
+        pad[len_off + (size_t)i] = (uint8_t)((bit_len >> (56 - i * 8)) & 0xffu);
+    }
+    sha256_shani_x1(pad, final_blocks, state);
+    for (int i = 0; i < 8; i++) {
+        uint32_t v = state[i];
+        out_hash[i * 4 + 0] = (uint8_t)(v >> 24);
+        out_hash[i * 4 + 1] = (uint8_t)(v >> 16);
+        out_hash[i * 4 + 2] = (uint8_t)(v >> 8);
+        out_hash[i * 4 + 3] = (uint8_t)v;
+    }
+}
+#endif
+
 #if defined(_WIN32)
 
 static BCRYPT_ALG_HANDLE g_bcrypt_alg = NULL;
 static DWORD g_bcrypt_obj_len = 0;
 
-static void sha256_global_init(void) {
+static void sha256_backend_global_init(void) {
     if (g_bcrypt_alg) return;
     NTSTATUS st = BCryptOpenAlgorithmProvider(
         &g_bcrypt_alg, BCRYPT_SHA256_ALGORITHM, NULL, BCRYPT_HASH_REUSABLE_FLAG);
@@ -364,10 +692,10 @@ static void sha256_global_init(void) {
 typedef struct {
     BCRYPT_HASH_HANDLE handle;
     PUCHAR obj;
-} Sha256Ctx;
+} Sha256BackendCtx;
 
-static void sha256_ctx_create(Sha256Ctx *ctx) {
-    sha256_global_init();
+static void sha256_backend_ctx_create(Sha256BackendCtx *ctx) {
+    sha256_backend_global_init();
     ctx->obj = (PUCHAR)xmalloc(g_bcrypt_obj_len);
     NTSTATUS st = BCryptCreateHash(
         g_bcrypt_alg, &ctx->handle, ctx->obj, g_bcrypt_obj_len, NULL, 0, BCRYPT_HASH_REUSABLE_FLAG);
@@ -378,7 +706,7 @@ static void sha256_ctx_create(Sha256Ctx *ctx) {
     }
 }
 
-static void sha256_ctx_destroy(Sha256Ctx *ctx) {
+static void sha256_backend_ctx_destroy(Sha256BackendCtx *ctx) {
     if (ctx->handle) {
         BCryptDestroyHash(ctx->handle);
         ctx->handle = NULL;
@@ -387,12 +715,12 @@ static void sha256_ctx_destroy(Sha256Ctx *ctx) {
     ctx->obj = NULL;
 }
 
-static void sha256_ctx_reset(Sha256Ctx *ctx) {
+static void sha256_backend_ctx_reset(Sha256BackendCtx *ctx) {
     /* Reusable CNG handles reset automatically upon BCryptFinishHash */
     (void)ctx;
 }
 
-static void sha256_ctx_update(Sha256Ctx *ctx, const void *data, size_t len) {
+static void sha256_backend_ctx_update(Sha256BackendCtx *ctx, const void *data, size_t len) {
     if (len == 0) return;
     const uint8_t *p = (const uint8_t *)data;
     while (len > 0) {
@@ -403,31 +731,31 @@ static void sha256_ctx_update(Sha256Ctx *ctx, const void *data, size_t len) {
     }
 }
 
-static void sha256_ctx_final(Sha256Ctx *ctx, uint8_t out[HASH_BIN_LEN]) {
+static void sha256_backend_ctx_final(Sha256BackendCtx *ctx, uint8_t out[HASH_BIN_LEN]) {
     BCryptFinishHash(ctx->handle, out, HASH_BIN_LEN, 0);
 }
 
 #elif defined(__APPLE__)
 
-static void sha256_global_init(void) {}
+static void sha256_backend_global_init(void) {}
 
 typedef struct {
     CC_SHA256_CTX cc;
-} Sha256Ctx;
+} Sha256BackendCtx;
 
-static void sha256_ctx_create(Sha256Ctx *ctx) {
+static void sha256_backend_ctx_create(Sha256BackendCtx *ctx) {
     CC_SHA256_Init(&ctx->cc);
 }
 
-static void sha256_ctx_destroy(Sha256Ctx *ctx) {
+static void sha256_backend_ctx_destroy(Sha256BackendCtx *ctx) {
     (void)ctx;
 }
 
-static void sha256_ctx_reset(Sha256Ctx *ctx) {
+static void sha256_backend_ctx_reset(Sha256BackendCtx *ctx) {
     CC_SHA256_Init(&ctx->cc);
 }
 
-static void sha256_ctx_update(Sha256Ctx *ctx, const void *data, size_t len) {
+static void sha256_backend_ctx_update(Sha256BackendCtx *ctx, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     while (len > 0) {
         CC_LONG chunk = (len > 0x40000000U) ? 0x40000000U : (CC_LONG)len;
@@ -437,20 +765,20 @@ static void sha256_ctx_update(Sha256Ctx *ctx, const void *data, size_t len) {
     }
 }
 
-static void sha256_ctx_final(Sha256Ctx *ctx, uint8_t out[HASH_BIN_LEN]) {
+static void sha256_backend_ctx_final(Sha256BackendCtx *ctx, uint8_t out[HASH_BIN_LEN]) {
     CC_SHA256_Final(out, &ctx->cc);
 }
 
 #else /* Linux / OpenSSL */
 
-static void sha256_global_init(void) {}
+static void sha256_backend_global_init(void) {}
 
 typedef struct {
     EVP_MD_CTX *evp;
     const EVP_MD *md;
-} Sha256Ctx;
+} Sha256BackendCtx;
 
-static void sha256_ctx_create(Sha256Ctx *ctx) {
+static void sha256_backend_ctx_create(Sha256BackendCtx *ctx) {
     ctx->evp = EVP_MD_CTX_new();
     ctx->md = EVP_sha256();
     if (!ctx->evp || !ctx->md) {
@@ -460,29 +788,135 @@ static void sha256_ctx_create(Sha256Ctx *ctx) {
     EVP_DigestInit_ex(ctx->evp, ctx->md, NULL);
 }
 
-static void sha256_ctx_destroy(Sha256Ctx *ctx) {
+static void sha256_backend_ctx_destroy(Sha256BackendCtx *ctx) {
     if (ctx->evp) {
         EVP_MD_CTX_free(ctx->evp);
         ctx->evp = NULL;
     }
 }
 
-static void sha256_ctx_reset(Sha256Ctx *ctx) {
+static void sha256_backend_ctx_reset(Sha256BackendCtx *ctx) {
     EVP_DigestInit_ex(ctx->evp, ctx->md, NULL);
 }
 
-static void sha256_ctx_update(Sha256Ctx *ctx, const void *data, size_t len) {
+static void sha256_backend_ctx_update(Sha256BackendCtx *ctx, const void *data, size_t len) {
     if (len > 0) {
         EVP_DigestUpdate(ctx->evp, data, len);
     }
 }
 
-static void sha256_ctx_final(Sha256Ctx *ctx, uint8_t out[HASH_BIN_LEN]) {
+static void sha256_backend_ctx_final(Sha256BackendCtx *ctx, uint8_t out[HASH_BIN_LEN]) {
     unsigned int out_len = 0;
     EVP_DigestFinal_ex(ctx->evp, out, &out_len);
 }
 
 #endif
+
+static void sha256_global_init(void) {
+    static bool inited = false;
+    if (inited) return;
+    inited = true;
+#ifdef CHECKFILE_HAVE_X86_SHANI
+    detect_x86_shani();
+    if (g_has_shani) return;
+#endif
+    sha256_backend_global_init();
+}
+
+typedef struct {
+#ifdef CHECKFILE_HAVE_X86_SHANI
+    uint32_t shani_state[8];
+    uint8_t  shani_rem[64];
+    size_t   shani_rem_len;
+    uint64_t shani_total;
+#endif
+    Sha256BackendCtx be;
+} Sha256Ctx;
+
+static void sha256_ctx_create(Sha256Ctx *ctx) {
+    memset(ctx, 0, sizeof(*ctx));
+    sha256_global_init();
+#ifdef CHECKFILE_HAVE_X86_SHANI
+    if (g_has_shani) {
+        sha256_iv_init(ctx->shani_state);
+        ctx->shani_rem_len = 0;
+        ctx->shani_total = 0;
+        return;
+    }
+#endif
+    sha256_backend_ctx_create(&ctx->be);
+}
+
+static void sha256_ctx_destroy(Sha256Ctx *ctx) {
+#ifdef CHECKFILE_HAVE_X86_SHANI
+    if (g_has_shani) {
+        (void)ctx;
+        return;
+    }
+#endif
+    sha256_backend_ctx_destroy(&ctx->be);
+}
+
+static void sha256_ctx_reset(Sha256Ctx *ctx) {
+#ifdef CHECKFILE_HAVE_X86_SHANI
+    if (g_has_shani) {
+        sha256_iv_init(ctx->shani_state);
+        ctx->shani_rem_len = 0;
+        ctx->shani_total = 0;
+        return;
+    }
+#endif
+    sha256_backend_ctx_reset(&ctx->be);
+}
+
+static void sha256_ctx_update(Sha256Ctx *ctx, const void *data, size_t len) {
+    if (len == 0) return;
+#ifdef CHECKFILE_HAVE_X86_SHANI
+    if (g_has_shani) {
+        const uint8_t *p = (const uint8_t *)data;
+        ctx->shani_total += (uint64_t)len;
+        if (ctx->shani_rem_len > 0) {
+            size_t need = 64 - ctx->shani_rem_len;
+            if (len < need) {
+                memcpy(ctx->shani_rem + ctx->shani_rem_len, p, len);
+                ctx->shani_rem_len += len;
+                return;
+            }
+            memcpy(ctx->shani_rem + ctx->shani_rem_len, p, need);
+            sha256_shani_x1(ctx->shani_rem, 1, ctx->shani_state);
+            ctx->shani_rem_len = 0;
+            p += need;
+            len -= need;
+        }
+        size_t full_blocks = len / 64;
+        if (full_blocks > 0) {
+            sha256_shani_x1(p, full_blocks, ctx->shani_state);
+            size_t adv = full_blocks * 64;
+            p += adv;
+            len -= adv;
+        }
+        if (len > 0) {
+            memcpy(ctx->shani_rem, p, len);
+            ctx->shani_rem_len = len;
+        }
+        return;
+    }
+#endif
+    sha256_backend_ctx_update(&ctx->be, data, len);
+}
+
+static void sha256_ctx_final(Sha256Ctx *ctx, uint8_t out[HASH_BIN_LEN]) {
+#ifdef CHECKFILE_HAVE_X86_SHANI
+    if (g_has_shani) {
+        sha256_shani_final(ctx->shani_state, ctx->shani_total,
+                           ctx->shani_rem, ctx->shani_rem_len, out);
+        ctx->shani_rem_len = 0;
+        ctx->shani_total = 0;
+        return;
+    }
+#endif
+    sha256_backend_ctx_final(&ctx->be, out);
+}
 
 static void sha256_oneshot(const void *data, size_t len, uint8_t out[HASH_BIN_LEN]) {
     Sha256Ctx ctx;
@@ -714,6 +1148,18 @@ static wchar_t *win_open_path(const char *utf8_path) {
     wcscat(lp, full);
     free(full);
     return lp;
+}
+
+static wchar_t *win_open_path_buf(const char *utf8_path, wchar_t *stack_buf,
+                                  size_t stack_cap, bool *out_heap) {
+    *out_heap = false;
+    int req = MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, NULL, 0);
+    if (req > 0 && (size_t)req <= stack_cap && req < 240) {
+        MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, stack_buf, (int)stack_cap);
+        return stack_buf;
+    }
+    *out_heap = true;
+    return win_open_path(utf8_path);
 }
 
 static FILE *utf8_fopen(const char *path, const char *mode) {
@@ -1310,24 +1756,41 @@ static void progress_stop(Progress *p) {
 }
 
 /* ---------------------------------------------------------------------------
- * Fast hardware-accelerated file hashing
+ * Fast hardware-accelerated file hashing & QoS/buffer helpers
  * --------------------------------------------------------------------------- */
-static os_err_t hash_file_with_ctx(const char *path, uint64_t size_hint, uint8_t *buf,
-                                   Sha256Ctx *ctx, Progress *prog, uint8_t out_hash[HASH_BIN_LEN]) {
+static void boost_qos_self(void) {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+}
+
+static size_t adaptive_buf_size(uint64_t max_file_size) {
+    if (max_file_size <= 4096) return 4096;
+    if (max_file_size >= (uint64_t)READ_BUF_SIZE) return READ_BUF_SIZE;
+    return (size_t)((max_file_size + 4095) & ~(uint64_t)4095);
+}
+
+static os_err_t hash_file_at_with_ctx(int dir_fd, const char *open_name, uint64_t size_hint,
+                                      uint8_t *buf, size_t buf_sz, Sha256Ctx *ctx,
+                                      Progress *prog, uint8_t out_hash[HASH_BIN_LEN]) {
 #if defined(_WIN32)
+    (void)dir_fd;
     (void)size_hint;
-    wchar_t *wpath = win_open_path(path);
+    wchar_t wstack[320];
+    bool w_heap = false;
+    wchar_t *wpath = win_open_path_buf(open_name, wstack, sizeof(wstack) / sizeof(wstack[0]), &w_heap);
     HANDLE h = CreateFileW(
         wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-    free(wpath);
+    if (w_heap) free(wpath);
     if (h == INVALID_HANDLE_VALUE) {
         return GetLastError();
     }
+    DWORD req_sz = (DWORD)(buf_sz > 0 ? buf_sz : READ_BUF_SIZE);
     sha256_ctx_reset(ctx);
     for (;;) {
         DWORD n = 0;
-        if (!ReadFile(h, buf, READ_BUF_SIZE, &n, NULL)) {
+        if (!ReadFile(h, buf, req_sz, &n, NULL)) {
             DWORD err = GetLastError();
             CloseHandle(h);
             return err;
@@ -1345,12 +1808,12 @@ static os_err_t hash_file_with_ctx(const char *path, uint64_t size_hint, uint8_t
     }
     return OS_ERR_OK;
 #else
-    int fd = open(path, O_RDONLY);
+    int fd = (dir_fd >= 0) ? openat(dir_fd, open_name, O_RDONLY) : open(open_name, O_RDONLY);
     if (fd < 0) {
         return errno;
     }
 #ifdef F_RDAHEAD
-    if (size_hint >= READ_BUF_SIZE) {
+    if (size_hint >= buf_sz && size_hint >= 65536) {
         (void)fcntl(fd, F_RDAHEAD, 1);
     }
 #else
@@ -1358,7 +1821,7 @@ static os_err_t hash_file_with_ctx(const char *path, uint64_t size_hint, uint8_t
 #endif
     sha256_ctx_reset(ctx);
     for (;;) {
-        ssize_t n = read(fd, buf, READ_BUF_SIZE);
+        ssize_t n = read(fd, buf, buf_sz);
         if (n > 0) {
             sha256_ctx_update(ctx, buf, (size_t)n);
             if (prog) {
@@ -1382,6 +1845,11 @@ static os_err_t hash_file_with_ctx(const char *path, uint64_t size_hint, uint8_t
 #endif
 }
 
+static os_err_t hash_file_with_ctx(const char *path, uint64_t size_hint, uint8_t *buf,
+                                   Sha256Ctx *ctx, Progress *prog, uint8_t out_hash[HASH_BIN_LEN]) {
+    return hash_file_at_with_ctx(-1, path, size_hint, buf, READ_BUF_SIZE, ctx, prog, out_hash);
+}
+
 /* ---------------------------------------------------------------------------
  * Single-file parallel hashing helper
  * --------------------------------------------------------------------------- */
@@ -1394,10 +1862,11 @@ typedef struct {
 } SingleHashJob;
 
 static void run_single_hash_job(SingleHashJob *job) {
-    uint8_t *buf = xmalloc(READ_BUF_SIZE);
+    size_t bsz = adaptive_buf_size(job->size);
+    uint8_t *buf = xmalloc(bsz);
     Sha256Ctx ctx;
     sha256_ctx_create(&ctx);
-    job->err = hash_file_with_ctx(job->path, job->size, buf, &ctx, job->prog, job->hash);
+    job->err = hash_file_at_with_ctx(-1, job->path, job->size, buf, bsz, &ctx, job->prog, job->hash);
     sha256_ctx_destroy(&ctx);
     free(buf);
 }
@@ -1409,14 +1878,73 @@ static unsigned __stdcall single_hash_thread(void *arg) {
 }
 #else
 static void *single_hash_thread(void *arg) {
+    boost_qos_self();
     run_single_hash_job((SingleHashJob *)arg);
     return NULL;
 }
 #endif
 
 /* ---------------------------------------------------------------------------
- * Folder entry representation & fast recursive scanner
+ * Bump-allocator string arena & fast recursive folder scanner
  * --------------------------------------------------------------------------- */
+#define ARENA_SLAB_SIZE (64 * 1024)
+
+typedef struct StrArenaBlock {
+    struct StrArenaBlock *next;
+    size_t used;
+    size_t cap;
+    char data[1];
+} StrArenaBlock;
+
+static void arena_free(StrArenaBlock *head) {
+    while (head) {
+        StrArenaBlock *nxt = head->next;
+        free(head);
+        head = nxt;
+    }
+}
+
+static char *arena_alloc(StrArenaBlock **head, size_t n) {
+    StrArenaBlock *b = *head;
+    if (!b || b->used + n > b->cap) {
+        size_t cap = n > ARENA_SLAB_SIZE ? n : ARENA_SLAB_SIZE;
+        b = xmalloc(sizeof(StrArenaBlock) + cap);
+        b->used = 0;
+        b->cap = cap;
+        b->next = *head;
+        *head = b;
+    }
+    char *p = b->data + b->used;
+    b->used += n;
+    return p;
+}
+
+static char *arena_strdup(StrArenaBlock **head, const char *s) {
+    size_t len = strlen(s) + 1;
+    char *copy = arena_alloc(head, len);
+    memcpy(copy, s, len);
+    return copy;
+}
+
+static char *arena_join_path(StrArenaBlock **head, const char *dir, const char *name) {
+    size_t dlen = strlen(dir);
+    while (dlen > 1 && is_sep(dir[dlen - 1])) {
+#if defined(_WIN32)
+        if (dlen == 3 && dir[1] == ':') break;
+#endif
+        dlen--;
+    }
+    size_t nlen = strlen(name);
+    bool need_slash = (dlen > 0 && !is_sep(dir[dlen - 1]));
+    char *out = arena_alloc(head, dlen + (need_slash ? 1 : 0) + nlen + 1);
+    memcpy(out, dir, dlen);
+    size_t pos = dlen;
+    if (need_slash) out[pos++] = '/';
+    memcpy(out + pos, name, nlen);
+    out[pos + nlen] = '\0';
+    return out;
+}
+
 typedef struct {
     char type;        /* 'F' = regular file, 'L' = symlink */
     char *relpath;
@@ -1426,17 +1954,26 @@ typedef struct {
     uint64_t ino;
     uint8_t hash[HASH_BIN_LEN];
     bool hashed;
+#if !defined(_WIN32)
+    int dir_fd;
+    const char *basename;
+#endif
 } Entry;
 
 typedef struct {
     Entry *items;
     size_t count;
     size_t cap;
+    StrArenaBlock *arena;
     bool ignore_junk;
     bool skip_root_checksums;
     size_t ignored_count;
     os_err_t err;
     char *err_path;
+#if !defined(_WIN32)
+    int dir_fds[MAX_CACHED_DIR_FDS];
+    size_t dir_fd_count;
+#endif
 } EntryList;
 
 static bool is_os_junk_name(const char *name) {
@@ -1464,10 +2001,12 @@ static void entry_list_init(EntryList *list, bool ignore_junk) {
 }
 
 static void entry_list_free(EntryList *list) {
-    for (size_t i = 0; i < list->count; i++) {
-        free(list->items[i].relpath);
-        free(list->items[i].fullpath);
+#if !defined(_WIN32)
+    for (size_t i = 0; i < list->dir_fd_count; i++) {
+        if (list->dir_fds[i] >= 0) close(list->dir_fds[i]);
     }
+#endif
+    arena_free(list->arena);
     free(list->items);
     free(list->err_path);
 }
@@ -1498,6 +2037,113 @@ static char *readlinkat_alloc(int dfd, const char *name, size_t *out_len) {
         free(buf);
         cap *= 2;
     }
+}
+
+typedef struct {
+    char *full;
+    char *rel;
+} SubdirPair;
+
+static void push_reg_entry(EntryList *list, char *rel, char *full, uint64_t size,
+                           uint64_t dev, uint64_t ino, int cached_fd, const char *name_in_full) {
+    Entry e;
+    memset(&e, 0, sizeof(e));
+    e.type = 'F';
+    e.relpath = rel;
+    e.fullpath = full;
+    e.size = size;
+    e.dev = dev;
+    e.ino = ino;
+    e.dir_fd = cached_fd;
+    e.basename = name_in_full;
+    entry_list_push(list, e);
+}
+
+static void push_link_entry(EntryList *list, char *rel, char *full, size_t tlen,
+                            const char *target, uint64_t dev, uint64_t ino) {
+    Entry e;
+    memset(&e, 0, sizeof(e));
+    e.type = 'L';
+    e.relpath = rel;
+    e.fullpath = full;
+    e.size = tlen;
+    e.dev = dev;
+    e.ino = ino;
+    e.dir_fd = -1;
+    sha256_oneshot(target, tlen, e.hash);
+    e.hashed = true;
+    entry_list_push(list, e);
+}
+
+static void scan_dir_recursive(EntryList *list, const char *full_dir, const char *rel_prefix);
+
+static void scan_dir_posix_readdir(EntryList *list, DIR *dir, int dfd,
+                                   const char *full_dir, const char *rel_prefix) {
+    int cached_fd = -1;
+    SubdirPair *subs = NULL;
+    size_t sub_cnt = 0, sub_cap = 0;
+
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        const char *name = de->d_name;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+            continue;
+        }
+        if (list->skip_root_checksums && rel_prefix[0] == '\0' && strcmp(name, "checksums.sha256") == 0) {
+            continue;
+        }
+        if (list->ignore_junk && is_os_junk_name(name)) {
+            list->ignored_count++;
+            continue;
+        }
+
+        struct stat st;
+        if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            list->err = errno;
+            list->err_path = join_path(full_dir, name);
+            break;
+        }
+
+        char *rel = rel_prefix[0]
+            ? arena_join_path(&list->arena, rel_prefix, name)
+            : arena_strdup(&list->arena, name);
+        char *full = arena_join_path(&list->arena, full_dir, name);
+
+        if (S_ISDIR(st.st_mode)) {
+            if (sub_cnt == sub_cap) {
+                sub_cap = sub_cap ? sub_cap * 2 : 16;
+                subs = xrealloc(subs, sub_cap * sizeof(SubdirPair));
+            }
+            subs[sub_cnt++] = (SubdirPair){ .full = full, .rel = rel };
+        } else if (S_ISREG(st.st_mode)) {
+            if (cached_fd < 0 && list->dir_fd_count < MAX_CACHED_DIR_FDS) {
+                int dup_fd = dup(dfd);
+                if (dup_fd >= 0) {
+                    cached_fd = dup_fd;
+                    list->dir_fds[list->dir_fd_count++] = dup_fd;
+                }
+            }
+            push_reg_entry(list, rel, full, (uint64_t)st.st_size, (uint64_t)st.st_dev,
+                           (uint64_t)st.st_ino, cached_fd, path_basename(full));
+        } else if (S_ISLNK(st.st_mode)) {
+            size_t tlen = 0;
+            char *target = readlinkat_alloc(dfd, name, &tlen);
+            if (!target) {
+                list->err = errno;
+                list->err_path = xstrdup(full);
+                break;
+            }
+            push_link_entry(list, rel, full, tlen, target, (uint64_t)st.st_dev, (uint64_t)st.st_ino);
+            free(target);
+        }
+    }
+
+    closedir(dir);
+
+    for (size_t s = 0; s < sub_cnt && list->err == OS_ERR_OK; s++) {
+        scan_dir_recursive(list, subs[s].full, subs[s].rel);
+    }
+    free(subs);
 }
 #endif
 
@@ -1538,18 +2184,18 @@ static void scan_dir_recursive(EntryList *list, const char *full_dir, const char
             continue;
         }
 
-        char *rel = rel_prefix[0] ? join_path(rel_prefix, name) : xstrdup(name);
-        char *full = join_path(full_dir, name);
-        free(name);
-
         if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
             if (ffd.dwReserved0 == IO_REPARSE_TAG_SYMLINK) {
+                char *rel = rel_prefix[0]
+                    ? arena_join_path(&list->arena, rel_prefix, name)
+                    : arena_strdup(&list->arena, name);
+                char *full = arena_join_path(&list->arena, full_dir, name);
+                free(name);
                 os_err_t lerr = OS_ERR_OK;
                 char *target = win_read_symlink_utf8(full, &lerr);
                 if (!target) {
                     list->err = lerr;
-                    list->err_path = full;
-                    free(rel);
+                    list->err_path = xstrdup(full);
                     break;
                 }
                 size_t tlen = strlen(target);
@@ -1565,15 +2211,22 @@ static void scan_dir_recursive(EntryList *list, const char *full_dir, const char
                 entry_list_push(list, e);
             } else {
                 /* Skip directory junctions/mount points to avoid symlink cycles */
-                free(rel);
-                free(full);
+                free(name);
             }
         } else if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            char *rel = rel_prefix[0]
+                ? arena_join_path(&list->arena, rel_prefix, name)
+                : arena_strdup(&list->arena, name);
+            char *full = arena_join_path(&list->arena, full_dir, name);
+            free(name);
             scan_dir_recursive(list, full, rel);
-            free(rel);
-            free(full);
             if (list->err != OS_ERR_OK) break;
         } else {
+            char *rel = rel_prefix[0]
+                ? arena_join_path(&list->arena, rel_prefix, name)
+                : arena_strdup(&list->arena, name);
+            char *full = arena_join_path(&list->arena, full_dir, name);
+            free(name);
             Entry e;
             memset(&e, 0, sizeof(e));
             e.type = 'F';
@@ -1591,6 +2244,152 @@ static void scan_dir_recursive(EntryList *list, const char *full_dir, const char
         list->err = end_err;
         list->err_path = xstrdup(full_dir);
     }
+#elif defined(__APPLE__)
+    int dfd = open(full_dir, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0) {
+        list->err = errno;
+        list->err_path = xstrdup(full_dir);
+        return;
+    }
+
+    struct attrlist al;
+    memset(&al, 0, sizeof(al));
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID |
+                    ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID;
+    al.fileattr = ATTR_FILE_DATALENGTH;
+
+    const size_t bulk_cap = 65536;
+    uint8_t *bulk_buf = xmalloc(bulk_cap);
+    SubdirPair *subs = NULL;
+    size_t sub_cnt = 0, sub_cap = 0;
+    int cached_fd = -1;
+    bool used_fallback = false;
+    bool first_call = true;
+
+    for (;;) {
+        int nret = getattrlistbulk(dfd, &al, bulk_buf, bulk_cap, 0);
+        if (nret < 0) {
+            if (first_call && (errno == ENOTSUP || errno == EINVAL)) {
+                DIR *dir = fdopendir(dfd);
+                if (dir) {
+                    free(bulk_buf);
+                    free(subs);
+                    used_fallback = true;
+                    scan_dir_posix_readdir(list, dir, dfd, full_dir, rel_prefix);
+                    return;
+                }
+            }
+            list->err = errno;
+            list->err_path = xstrdup(full_dir);
+            break;
+        }
+        first_call = false;
+        if (nret == 0) break;
+
+        const uint8_t *ptr = bulk_buf;
+        for (int k = 0; k < nret; k++) {
+            uint32_t entry_len = 0;
+            memcpy(&entry_len, ptr, sizeof(entry_len));
+            const uint8_t *next = ptr + entry_len;
+            const uint8_t *p = ptr + sizeof(entry_len);
+
+            attribute_set_t ret;
+            memcpy(&ret, p, sizeof(ret));
+            p += sizeof(ret);
+
+            const char *name = "";
+            if (ret.commonattr & ATTR_CMN_NAME) {
+                attrreference_t nr;
+                memcpy(&nr, p, sizeof(nr));
+                name = (const char *)p + nr.attr_dataoffset;
+                p += sizeof(nr);
+            }
+            dev_t dev = 0;
+            if (ret.commonattr & ATTR_CMN_DEVID) {
+                memcpy(&dev, p, sizeof(dev));
+                p += sizeof(dev);
+            }
+            fsobj_type_t objtype = VNON;
+            if (ret.commonattr & ATTR_CMN_OBJTYPE) {
+                memcpy(&objtype, p, sizeof(objtype));
+                p += sizeof(objtype);
+            }
+            uint64_t ino = 0;
+            if (ret.commonattr & ATTR_CMN_FILEID) {
+                memcpy(&ino, p, sizeof(ino));
+                p += sizeof(ino);
+            }
+            if (ret.commonattr & ATTR_CMN_ERROR) {
+                uint32_t aerr = 0;
+                memcpy(&aerr, p, sizeof(aerr));
+                p += sizeof(aerr);
+                (void)aerr;
+            }
+            off_t dlen = 0;
+            if (ret.fileattr & ATTR_FILE_DATALENGTH) {
+                memcpy(&dlen, p, sizeof(dlen));
+                p += sizeof(dlen);
+            }
+            ptr = next;
+
+            if (name[0] == '\0' || (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))) {
+                continue;
+            }
+            if (list->skip_root_checksums && rel_prefix[0] == '\0' && strcmp(name, "checksums.sha256") == 0) {
+                continue;
+            }
+            if (list->ignore_junk && is_os_junk_name(name)) {
+                list->ignored_count++;
+                continue;
+            }
+
+            if (objtype != VDIR && objtype != VREG && objtype != VLNK) {
+                continue;
+            }
+
+            char *rel = rel_prefix[0]
+                ? arena_join_path(&list->arena, rel_prefix, name)
+                : arena_strdup(&list->arena, name);
+            char *full = arena_join_path(&list->arena, full_dir, name);
+
+            if (objtype == VDIR) {
+                if (sub_cnt == sub_cap) {
+                    sub_cap = sub_cap ? sub_cap * 2 : 16;
+                    subs = xrealloc(subs, sub_cap * sizeof(SubdirPair));
+                }
+                subs[sub_cnt++] = (SubdirPair){ .full = full, .rel = rel };
+            } else if (objtype == VREG) {
+                if (cached_fd < 0 && list->dir_fd_count < MAX_CACHED_DIR_FDS) {
+                    cached_fd = dfd;
+                    list->dir_fds[list->dir_fd_count++] = dfd;
+                }
+                push_reg_entry(list, rel, full, (uint64_t)dlen, (uint64_t)dev, ino,
+                               cached_fd, path_basename(full));
+            } else {
+                size_t tlen = 0;
+                char *target = readlinkat_alloc(dfd, name, &tlen);
+                if (!target) {
+                    list->err = errno;
+                    list->err_path = xstrdup(full);
+                    break;
+                }
+                push_link_entry(list, rel, full, tlen, target, (uint64_t)dev, ino);
+                free(target);
+            }
+        }
+        if (list->err != OS_ERR_OK) break;
+    }
+
+    free(bulk_buf);
+    if (!used_fallback && cached_fd < 0) {
+        close(dfd);
+    }
+
+    for (size_t s = 0; s < sub_cnt && list->err == OS_ERR_OK; s++) {
+        scan_dir_recursive(list, subs[s].full, subs[s].rel);
+    }
+    free(subs);
 #else
     DIR *dir = opendir(full_dir);
     if (!dir) {
@@ -1598,76 +2397,7 @@ static void scan_dir_recursive(EntryList *list, const char *full_dir, const char
         list->err_path = xstrdup(full_dir);
         return;
     }
-    int dfd = dirfd(dir);
-
-    struct dirent *de;
-    while ((de = readdir(dir)) != NULL) {
-        const char *name = de->d_name;
-        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
-            continue;
-        }
-        if (list->skip_root_checksums && rel_prefix[0] == '\0' && strcmp(name, "checksums.sha256") == 0) {
-            continue;
-        }
-        if (list->ignore_junk && is_os_junk_name(name)) {
-            list->ignored_count++;
-            continue;
-        }
-
-        struct stat st;
-        if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-            list->err = errno;
-            list->err_path = join_path(full_dir, name);
-            break;
-        }
-
-        char *rel = rel_prefix[0] ? join_path(rel_prefix, name) : xstrdup(name);
-        char *full = join_path(full_dir, name);
-
-        if (S_ISDIR(st.st_mode)) {
-            scan_dir_recursive(list, full, rel);
-            free(rel);
-            free(full);
-            if (list->err != OS_ERR_OK) break;
-        } else if (S_ISREG(st.st_mode)) {
-            Entry e;
-            memset(&e, 0, sizeof(e));
-            e.type = 'F';
-            e.relpath = rel;
-            e.fullpath = full;
-            e.size = (uint64_t)st.st_size;
-            e.dev = (uint64_t)st.st_dev;
-            e.ino = (uint64_t)st.st_ino;
-            e.hashed = false;
-            entry_list_push(list, e);
-        } else if (S_ISLNK(st.st_mode)) {
-            size_t tlen = 0;
-            char *target = readlinkat_alloc(dfd, name, &tlen);
-            if (!target) {
-                list->err = errno;
-                list->err_path = full;
-                free(rel);
-                break;
-            }
-            Entry e;
-            memset(&e, 0, sizeof(e));
-            e.type = 'L';
-            e.relpath = rel;
-            e.fullpath = full;
-            e.size = tlen;
-            e.dev = (uint64_t)st.st_dev;
-            e.ino = (uint64_t)st.st_ino;
-            sha256_oneshot(target, tlen, e.hash);
-            e.hashed = true;
-            free(target);
-            entry_list_push(list, e);
-        } else {
-            free(rel);
-            free(full);
-        }
-    }
-
-    closedir(dir);
+    scan_dir_posix_readdir(list, dir, dirfd(dir), full_dir, rel_prefix);
 #endif
 }
 
@@ -1696,13 +2426,367 @@ static unsigned __stdcall scan_thread_fn(void *arg) {
 }
 #else
 static void *scan_thread_fn(void *arg) {
+    boost_qos_self();
     run_scan_job((ScanThreadArg *)arg);
     return NULL;
 }
 #endif
 
 /* ---------------------------------------------------------------------------
- * Hybrid double-ended multithreaded file hashing pool
+ * ARMv8.0-A dual-stream interleaved hardware SHA-256 (Apple Silicon M1+)
+ * --------------------------------------------------------------------------- */
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+static inline uint32x4_t sha256_load_be32x4(const uint8_t *p) {
+    return vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p)));
+}
+
+#define SHA256_RND1(s0, s1, w, ki) do { \
+    uint32x4_t t_ = vaddq_u32((w), vld1q_u32(SHA256_K + (ki))); \
+    uint32x4_t s0o_ = (s0); \
+    (s0) = vsha256hq_u32((s0), (s1), t_); \
+    (s1) = vsha256h2q_u32((s1), s0o_, t_); \
+} while (0)
+
+#define SHA256_SCHED(w0, w1, w2, w3) \
+    (w0) = vsha256su1q_u32(vsha256su0q_u32((w0), (w1)), (w2), (w3))
+
+static void sha256_armv8_x1(const uint8_t *data, size_t nblocks, uint32_t state[8]) {
+    uint32x4_t s0 = vld1q_u32(state);
+    uint32x4_t s1 = vld1q_u32(state + 4);
+    for (size_t b = 0; b < nblocks; b++, data += 64) {
+        uint32x4_t s0s = s0, s1s = s1;
+        uint32x4_t w0 = sha256_load_be32x4(data);
+        uint32x4_t w1 = sha256_load_be32x4(data + 16);
+        uint32x4_t w2 = sha256_load_be32x4(data + 32);
+        uint32x4_t w3 = sha256_load_be32x4(data + 48);
+        SHA256_RND1(s0, s1, w0, 0);  SHA256_SCHED(w0, w1, w2, w3);
+        SHA256_RND1(s0, s1, w1, 4);  SHA256_SCHED(w1, w2, w3, w0);
+        SHA256_RND1(s0, s1, w2, 8);  SHA256_SCHED(w2, w3, w0, w1);
+        SHA256_RND1(s0, s1, w3, 12); SHA256_SCHED(w3, w0, w1, w2);
+        SHA256_RND1(s0, s1, w0, 16); SHA256_SCHED(w0, w1, w2, w3);
+        SHA256_RND1(s0, s1, w1, 20); SHA256_SCHED(w1, w2, w3, w0);
+        SHA256_RND1(s0, s1, w2, 24); SHA256_SCHED(w2, w3, w0, w1);
+        SHA256_RND1(s0, s1, w3, 28); SHA256_SCHED(w3, w0, w1, w2);
+        SHA256_RND1(s0, s1, w0, 32); SHA256_SCHED(w0, w1, w2, w3);
+        SHA256_RND1(s0, s1, w1, 36); SHA256_SCHED(w1, w2, w3, w0);
+        SHA256_RND1(s0, s1, w2, 40); SHA256_SCHED(w2, w3, w0, w1);
+        SHA256_RND1(s0, s1, w3, 44); SHA256_SCHED(w3, w0, w1, w2);
+        SHA256_RND1(s0, s1, w0, 48);
+        SHA256_RND1(s0, s1, w1, 52);
+        SHA256_RND1(s0, s1, w2, 56);
+        SHA256_RND1(s0, s1, w3, 60);
+        s0 = vaddq_u32(s0, s0s);
+        s1 = vaddq_u32(s1, s1s);
+    }
+    vst1q_u32(state, s0);
+    vst1q_u32(state + 4, s1);
+}
+
+static void sha256_armv8_x2(const uint8_t *da, const uint8_t *db, size_t nblocks,
+                            uint32_t sa[8], uint32_t sb[8]) {
+    uint32x4_t a0 = vld1q_u32(sa), a1 = vld1q_u32(sa + 4);
+    uint32x4_t b0 = vld1q_u32(sb), b1 = vld1q_u32(sb + 4);
+    for (size_t i = 0; i < nblocks; i++, da += 64, db += 64) {
+        uint32x4_t a0s = a0, a1s = a1, b0s = b0, b1s = b1;
+        uint32x4_t wa0 = sha256_load_be32x4(da),      wb0 = sha256_load_be32x4(db);
+        uint32x4_t wa1 = sha256_load_be32x4(da + 16), wb1 = sha256_load_be32x4(db + 16);
+        uint32x4_t wa2 = sha256_load_be32x4(da + 32), wb2 = sha256_load_be32x4(db + 32);
+        uint32x4_t wa3 = sha256_load_be32x4(da + 48), wb3 = sha256_load_be32x4(db + 48);
+#define SHA256_STEP2(wa, wb, wa_1, wa_2, wa_3, wb_1, wb_2, wb_3, ki, do_msg) do { \
+    uint32x4_t kv_ = vld1q_u32(SHA256_K + (ki)); \
+    uint32x4_t ta_ = vaddq_u32((wa), kv_); \
+    uint32x4_t tb_ = vaddq_u32((wb), kv_); \
+    uint32x4_t a0o_ = a0, b0o_ = b0; \
+    a0 = vsha256hq_u32(a0, a1, ta_);   b0 = vsha256hq_u32(b0, b1, tb_); \
+    a1 = vsha256h2q_u32(a1, a0o_, ta_); b1 = vsha256h2q_u32(b1, b0o_, tb_); \
+    if (do_msg) { \
+        (wa) = vsha256su1q_u32(vsha256su0q_u32((wa), (wa_1)), (wa_2), (wa_3)); \
+        (wb) = vsha256su1q_u32(vsha256su0q_u32((wb), (wb_1)), (wb_2), (wb_3)); \
+    } \
+} while (0)
+        SHA256_STEP2(wa0, wb0, wa1, wa2, wa3, wb1, wb2, wb3, 0,  1);
+        SHA256_STEP2(wa1, wb1, wa2, wa3, wa0, wb2, wb3, wb0, 4,  1);
+        SHA256_STEP2(wa2, wb2, wa3, wa0, wa1, wb3, wb0, wb1, 8,  1);
+        SHA256_STEP2(wa3, wb3, wa0, wa1, wa2, wb0, wb1, wb2, 12, 1);
+        SHA256_STEP2(wa0, wb0, wa1, wa2, wa3, wb1, wb2, wb3, 16, 1);
+        SHA256_STEP2(wa1, wb1, wa2, wa3, wa0, wb2, wb3, wb0, 20, 1);
+        SHA256_STEP2(wa2, wb2, wa3, wa0, wa1, wb3, wb0, wb1, 24, 1);
+        SHA256_STEP2(wa3, wb3, wa0, wa1, wa2, wb0, wb1, wb2, 28, 1);
+        SHA256_STEP2(wa0, wb0, wa1, wa2, wa3, wb1, wb2, wb3, 32, 1);
+        SHA256_STEP2(wa1, wb1, wa2, wa3, wa0, wb2, wb3, wb0, 36, 1);
+        SHA256_STEP2(wa2, wb2, wa3, wa0, wa1, wb3, wb0, wb1, 40, 1);
+        SHA256_STEP2(wa3, wb3, wa0, wa1, wa2, wb0, wb1, wb2, 44, 1);
+        SHA256_STEP2(wa0, wb0, wa1, wa2, wa3, wb1, wb2, wb3, 48, 0);
+        SHA256_STEP2(wa1, wb1, wa2, wa3, wa0, wb2, wb3, wb0, 52, 0);
+        SHA256_STEP2(wa2, wb2, wa3, wa0, wa1, wb3, wb0, wb1, 56, 0);
+        SHA256_STEP2(wa3, wb3, wa0, wa1, wa2, wb0, wb1, wb2, 60, 0);
+        a0 = vaddq_u32(a0, a0s); a1 = vaddq_u32(a1, a1s);
+        b0 = vaddq_u32(b0, b0s); b1 = vaddq_u32(b1, b1s);
+    }
+    vst1q_u32(sa, a0); vst1q_u32(sa + 4, a1);
+    vst1q_u32(sb, b0); vst1q_u32(sb + 4, b1);
+}
+
+static void sha256_armv8_final(uint32_t state[8], uint64_t total_bytes,
+                               const uint8_t *rem, size_t rem_len, uint8_t out_hash[HASH_BIN_LEN]) {
+    uint8_t pad[128];
+    memset(pad, 0, sizeof(pad));
+    if (rem_len > 0) {
+        memcpy(pad, rem, rem_len);
+    }
+    pad[rem_len] = 0x80;
+    size_t final_blocks = (rem_len + 1 + 8 <= 64) ? 1 : 2;
+    uint64_t bit_len = total_bytes * 8ULL;
+    size_t len_off = final_blocks * 64 - 8;
+    for (int i = 0; i < 8; i++) {
+        pad[len_off + (size_t)i] = (uint8_t)((bit_len >> (56 - i * 8)) & 0xffu);
+    }
+    sha256_armv8_x1(pad, final_blocks, state);
+    for (int i = 0; i < 8; i++) {
+        uint32_t v = state[i];
+        out_hash[i * 4 + 0] = (uint8_t)(v >> 24);
+        out_hash[i * 4 + 1] = (uint8_t)(v >> 16);
+        out_hash[i * 4 + 2] = (uint8_t)(v >> 8);
+        out_hash[i * 4 + 3] = (uint8_t)v;
+    }
+}
+#endif
+
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+#  define CHECKFILE_HAVE_HW_PAIR 1
+#elif defined(CHECKFILE_HAVE_X86_SHANI)
+#  define CHECKFILE_HAVE_HW_PAIR 1
+#endif
+
+#if defined(CHECKFILE_HAVE_HW_PAIR)
+
+static bool has_hw_pair_support(void) {
+#if defined(CHECKFILE_HAVE_X86_SHANI)
+    return g_has_shani;
+#else
+    return true;
+#endif
+}
+
+typedef struct {
+#if defined(_WIN32)
+    HANDLE h;
+#else
+    int fd;
+#endif
+} PairStream;
+
+static os_err_t pair_stream_open(PairStream *ps, const Entry *e) {
+#if defined(_WIN32)
+    (void)e->size;
+    wchar_t wstack[320];
+    bool w_heap = false;
+    wchar_t *wpath = win_open_path_buf(e->fullpath, wstack, sizeof(wstack) / sizeof(wstack[0]), &w_heap);
+    HANDLE h = CreateFileW(
+        wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (w_heap) free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        ps->h = INVALID_HANDLE_VALUE;
+        return GetLastError();
+    }
+    ps->h = h;
+    return OS_ERR_OK;
+#else
+    int fd = (e->dir_fd >= 0)
+        ? openat(e->dir_fd, e->basename, O_RDONLY)
+        : open(e->fullpath, O_RDONLY);
+    if (fd < 0) {
+        ps->fd = -1;
+        return errno;
+    }
+#ifdef F_RDAHEAD
+    if (e->size >= 65536) (void)fcntl(fd, F_RDAHEAD, 1);
+#endif
+    ps->fd = fd;
+    return OS_ERR_OK;
+#endif
+}
+
+static void pair_stream_close(PairStream *ps) {
+#if defined(_WIN32)
+    if (ps->h != INVALID_HANDLE_VALUE) {
+        CloseHandle(ps->h);
+        ps->h = INVALID_HANDLE_VALUE;
+    }
+#else
+    if (ps->fd >= 0) {
+        close(ps->fd);
+        ps->fd = -1;
+    }
+#endif
+}
+
+/* Returns 1 if bytes read (*out_n > 0), 0 on EOF, -1 on error (*out_err set) */
+static int pair_stream_read(PairStream *ps, uint8_t *dst, size_t cap, size_t *out_n, os_err_t *out_err) {
+#if defined(_WIN32)
+    DWORD n = 0;
+    if (!ReadFile(ps->h, dst, (DWORD)cap, &n, NULL)) {
+        *out_err = GetLastError();
+        return -1;
+    }
+    if (n == 0) return 0;
+    *out_n = (size_t)n;
+    return 1;
+#else
+    for (;;) {
+        ssize_t n = read(ps->fd, dst, cap);
+        if (n > 0) {
+            *out_n = (size_t)n;
+            return 1;
+        }
+        if (n == 0) return 0;
+        if (errno != EINTR) {
+            *out_err = errno;
+            return -1;
+        }
+    }
+#endif
+}
+
+static void sha256_hw_x1(const uint8_t *data, size_t nblocks, uint32_t state[8]) {
+#if defined(CHECKFILE_HAVE_X86_SHANI)
+    sha256_shani_x1(data, nblocks, state);
+#else
+    sha256_armv8_x1(data, nblocks, state);
+#endif
+}
+
+static void sha256_hw_x2(const uint8_t *da, const uint8_t *db, size_t nblocks,
+                         uint32_t sa[8], uint32_t sb[8]) {
+#if defined(CHECKFILE_HAVE_X86_SHANI)
+    sha256_shani_x2(da, db, nblocks, sa, sb);
+#else
+    sha256_armv8_x2(da, db, nblocks, sa, sb);
+#endif
+}
+
+static void sha256_hw_final(uint32_t state[8], uint64_t total_bytes,
+                            const uint8_t *rem, size_t rem_len, uint8_t out_hash[HASH_BIN_LEN]) {
+#if defined(CHECKFILE_HAVE_X86_SHANI)
+    sha256_shani_final(state, total_bytes, rem, rem_len, out_hash);
+#else
+    sha256_armv8_final(state, total_bytes, rem, rem_len, out_hash);
+#endif
+}
+
+static os_err_t hash_file_pair_hw(const Entry *ea, const Entry *eb,
+                                   uint8_t *bufA, uint8_t *bufB, size_t buf_sz,
+                                   Progress *prog, uint8_t outA[HASH_BIN_LEN],
+                                   uint8_t outB[HASH_BIN_LEN], const char **err_path_out) {
+    PairStream sA, sB;
+    os_err_t rc = pair_stream_open(&sA, ea);
+    if (rc != OS_ERR_OK) {
+        *err_path_out = ea->fullpath;
+        return rc;
+    }
+    rc = pair_stream_open(&sB, eb);
+    if (rc != OS_ERR_OK) {
+        pair_stream_close(&sA);
+        *err_path_out = eb->fullpath;
+        return rc;
+    }
+
+    uint32_t stA[8], stB[8];
+    sha256_iv_init(stA);
+    sha256_iv_init(stB);
+
+    size_t lenA = 0, lenB = 0;
+    uint64_t totA = 0, totB = 0;
+    bool eofA = false, eofB = false;
+    bool doneA = false, doneB = false;
+
+    for (;;) {
+        if (!eofA && lenA < 65536) {
+            size_t got_n = 0;
+            os_err_t rerr = OS_ERR_OK;
+            int r = pair_stream_read(&sA, bufA + lenA, buf_sz - lenA, &got_n, &rerr);
+            if (r > 0) {
+                lenA += got_n;
+                totA += (uint64_t)got_n;
+                if (prog) a_u64_add(&prog->bytes_done, (uint64_t)got_n);
+            } else if (r == 0) {
+                eofA = true;
+            } else {
+                pair_stream_close(&sA);
+                pair_stream_close(&sB);
+                *err_path_out = ea->fullpath;
+                return rerr;
+            }
+        }
+        if (!eofB && lenB < 65536) {
+            size_t got_n = 0;
+            os_err_t rerr = OS_ERR_OK;
+            int r = pair_stream_read(&sB, bufB + lenB, buf_sz - lenB, &got_n, &rerr);
+            if (r > 0) {
+                lenB += got_n;
+                totB += (uint64_t)got_n;
+                if (prog) a_u64_add(&prog->bytes_done, (uint64_t)got_n);
+            } else if (r == 0) {
+                eofB = true;
+            } else {
+                pair_stream_close(&sA);
+                pair_stream_close(&sB);
+                *err_path_out = eb->fullpath;
+                return rerr;
+            }
+        }
+
+        size_t blkA = lenA / 64;
+        size_t blkB = lenB / 64;
+        size_t paired = blkA < blkB ? blkA : blkB;
+        if (paired > 0) {
+            sha256_hw_x2(bufA, bufB, paired, stA, stB);
+            size_t cons = paired * 64;
+            lenA -= cons;
+            if (lenA > 0) memmove(bufA, bufA + cons, lenA);
+            lenB -= cons;
+            if (lenB > 0) memmove(bufB, bufB + cons, lenB);
+            blkA -= paired;
+            blkB -= paired;
+        }
+
+        if (eofA && !doneA && lenA < 64) {
+            sha256_hw_final(stA, totA, bufA, lenA, outA);
+            doneA = true;
+            lenA = 0;
+            pair_stream_close(&sA);
+            if (prog) a_sz_fetch_add(&prog->files_done, 1);
+        }
+        if (eofB && !doneB && lenB < 64) {
+            sha256_hw_final(stB, totB, bufB, lenB, outB);
+            doneB = true;
+            lenB = 0;
+            pair_stream_close(&sB);
+            if (prog) a_sz_fetch_add(&prog->files_done, 1);
+        }
+
+        if (doneA && doneB) break;
+
+        if (doneA && blkB > 0) {
+            sha256_hw_x1(bufB, blkB, stB);
+            size_t cons = blkB * 64;
+            lenB -= cons;
+            if (lenB > 0) memmove(bufB, bufB + cons, lenB);
+        } else if (doneB && blkA > 0) {
+            sha256_hw_x1(bufA, blkA, stA);
+            size_t cons = blkA * 64;
+            lenA -= cons;
+            if (lenA > 0) memmove(bufA, bufA + cons, lenA);
+        }
+    }
+
+    return OS_ERR_OK;
+}
+#endif /* CHECKFILE_HAVE_HW_PAIR */
+
+/* ---------------------------------------------------------------------------
+ * Lock-free double-ended multithreaded file hashing pool
  * Even workers pop largest-first (head) to avoid tail stragglers;
  * Odd workers pop smallest-first (tail) so file counts advance smoothly.
  * --------------------------------------------------------------------------- */
@@ -1714,7 +2798,10 @@ typedef struct {
 typedef struct {
     HashTask *tasks;
     size_t count;
+    size_t buf_size;
     Progress *prog;
+    atomic_u64_t bounds; /* ((uint64_t)head << 32) | (uint64_t)tail */
+    bool use_lockfree;
     os_mutex_t queue_mu;
     size_t head;
     size_t tail;
@@ -1736,9 +2823,80 @@ static int cmp_task_size_desc(const void *a, const void *b) {
     return 0;
 }
 
+static int pool_pop_tasks(HashPool *pool, bool from_tail, bool allow_pair,
+                          size_t *idx1, size_t *idx2) {
+    if (pool->use_lockfree) {
+        uint64_t cur = a_u64_load(&pool->bounds);
+        for (;;) {
+            uint32_t h = (uint32_t)(cur >> 32);
+            uint32_t t = (uint32_t)(cur & 0xffffffffU);
+            if (h >= t) return 0;
+            uint32_t avail = t - h;
+            if (allow_pair && avail >= 2) {
+                uint32_t a = from_tail ? (t - 1) : h;
+                uint32_t b = from_tail ? (t - 2) : (h + 1);
+                if (pool->tasks[a].entry->size >= 65536 &&
+                    pool->tasks[b].entry->size >= 65536) {
+                    uint64_t next = from_tail
+                        ? (((uint64_t)h << 32) | (uint64_t)(t - 2))
+                        : (((uint64_t)(h + 2) << 32) | (uint64_t)t);
+                    if (a_u64_cas(&pool->bounds, &cur, next)) {
+                        *idx1 = (size_t)a;
+                        *idx2 = (size_t)b;
+                        return 2;
+                    }
+                    continue;
+                }
+            }
+            uint32_t idx = from_tail ? (t - 1) : h;
+            uint64_t next = from_tail
+                ? (((uint64_t)h << 32) | (uint64_t)(t - 1))
+                : (((uint64_t)(h + 1) << 32) | (uint64_t)t);
+            if (a_u64_cas(&pool->bounds, &cur, next)) {
+                *idx1 = (size_t)idx;
+                return 1;
+            }
+        }
+    }
+
+    (void)allow_pair;
+    os_mutex_lock(&pool->queue_mu);
+    if (pool->head >= pool->tail) {
+        os_mutex_unlock(&pool->queue_mu);
+        return 0;
+    }
+    *idx1 = from_tail ? (--pool->tail) : (pool->head++);
+    os_mutex_unlock(&pool->queue_mu);
+    return 1;
+}
+
+static void record_pool_error(HashPool *pool, os_err_t rc, const char *err_p) {
+    int expected = 0;
+    if (a_i32_cas(&pool->err_code, &expected, (int)rc)) {
+        os_mutex_lock(&pool->err_mu);
+        pool->err_path = xstrdup(err_p);
+        os_mutex_unlock(&pool->err_mu);
+    }
+}
+
+static void finish_task_entry(HashTask *task) {
+    task->entry->hashed = true;
+    if (task->copy_to) {
+        memcpy(task->copy_to->hash, task->entry->hash, HASH_BIN_LEN);
+        task->copy_to->hashed = true;
+    }
+}
+
 static void run_worker_loop(WorkerArg *wa) {
     HashPool *pool = wa->pool;
-    uint8_t *buf = xmalloc(READ_BUF_SIZE);
+    size_t bsz = pool->buf_size;
+    uint8_t *buf = xmalloc(bsz);
+#ifdef CHECKFILE_HAVE_HW_PAIR
+    bool allow_pair = (bsz >= 65536) && has_hw_pair_support();
+    uint8_t *buf2 = allow_pair ? xmalloc(bsz) : NULL;
+#else
+    bool allow_pair = false;
+#endif
     Sha256Ctx ctx;
     sha256_ctx_create(&ctx);
 
@@ -1746,33 +2904,47 @@ static void run_worker_loop(WorkerArg *wa) {
         if (a_i32_load(&pool->err_code) != 0) {
             break;
         }
-        os_mutex_lock(&pool->queue_mu);
-        if (pool->head >= pool->tail) {
-            os_mutex_unlock(&pool->queue_mu);
-            break;
-        }
-        size_t idx = wa->from_tail ? (--pool->tail) : (pool->head++);
-        os_mutex_unlock(&pool->queue_mu);
+        size_t idx1 = 0, idx2 = 0;
+        int got = pool_pop_tasks(pool, wa->from_tail, allow_pair, &idx1, &idx2);
+        if (got == 0) break;
 
-        Entry *e = pool->tasks[idx].entry;
-        os_err_t rc = hash_file_with_ctx(e->fullpath, e->size, buf, &ctx, pool->prog, e->hash);
-        if (rc != OS_ERR_OK) {
-            int expected = 0;
-            if (a_i32_cas(&pool->err_code, &expected, (int)rc)) {
-                os_mutex_lock(&pool->err_mu);
-                pool->err_path = xstrdup(e->fullpath);
-                os_mutex_unlock(&pool->err_mu);
+#ifdef CHECKFILE_HAVE_HW_PAIR
+        if (got == 2) {
+            Entry *ea = pool->tasks[idx1].entry;
+            Entry *eb = pool->tasks[idx2].entry;
+            const char *err_p = ea->fullpath;
+            os_err_t rc = hash_file_pair_hw(
+                ea, eb, buf, buf2, bsz, pool->prog, ea->hash, eb->hash, &err_p);
+            if (rc != OS_ERR_OK) {
+                record_pool_error(pool, rc, err_p);
+                break;
             }
+            finish_task_entry(&pool->tasks[idx1]);
+            finish_task_entry(&pool->tasks[idx2]);
+            continue;
+        }
+#endif
+
+        Entry *e = pool->tasks[idx1].entry;
+#if !defined(_WIN32)
+        int dfd = e->dir_fd;
+        const char *open_name = (dfd >= 0 && e->basename) ? e->basename : e->fullpath;
+#else
+        int dfd = -1;
+        const char *open_name = e->fullpath;
+#endif
+        os_err_t rc = hash_file_at_with_ctx(dfd, open_name, e->size, buf, bsz, &ctx, pool->prog, e->hash);
+        if (rc != OS_ERR_OK) {
+            record_pool_error(pool, rc, e->fullpath);
             break;
         }
-        e->hashed = true;
-        if (pool->tasks[idx].copy_to) {
-            memcpy(pool->tasks[idx].copy_to->hash, e->hash, HASH_BIN_LEN);
-            pool->tasks[idx].copy_to->hashed = true;
-        }
+        finish_task_entry(&pool->tasks[idx1]);
     }
 
     sha256_ctx_destroy(&ctx);
+#ifdef CHECKFILE_HAVE_HW_PAIR
+    free(buf2);
+#endif
     free(buf);
 }
 
@@ -1783,6 +2955,7 @@ static unsigned __stdcall worker_thread_fn(void *arg) {
 }
 #else
 static void *worker_thread_fn(void *arg) {
+    boost_qos_self();
     run_worker_loop((WorkerArg *)arg);
     return NULL;
 }
@@ -1804,7 +2977,10 @@ static os_err_t run_hash_pool(HashTask *tasks, size_t count, int num_jobs,
     HashPool pool;
     pool.tasks = tasks;
     pool.count = count;
+    pool.buf_size = adaptive_buf_size(tasks[0].entry->size);
     pool.prog = prog;
+    pool.use_lockfree = (count <= (size_t)UINT32_MAX);
+    a_u64_init(&pool.bounds, pool.use_lockfree ? (uint64_t)count : 0ULL);
     os_mutex_init(&pool.queue_mu);
     pool.head = 0;
     pool.tail = count;
@@ -2315,11 +3491,12 @@ static int run_file_mode(const char *source_path, const char *target_path,
     if (hash_mode) {
         Progress prog;
         progress_start(&prog, src_st.size, 1, false, quiet);
-        uint8_t *buf = xmalloc(READ_BUF_SIZE);
+        size_t bsz = adaptive_buf_size(src_st.size);
+        uint8_t *buf = xmalloc(bsz);
         Sha256Ctx ctx;
         sha256_ctx_create(&ctx);
         uint8_t src_bin[HASH_BIN_LEN];
-        os_err_t err = hash_file_with_ctx(source_path, src_st.size, buf, &ctx, &prog, src_bin);
+        os_err_t err = hash_file_at_with_ctx(-1, source_path, src_st.size, buf, bsz, &ctx, &prog, src_bin);
         sha256_ctx_destroy(&ctx);
         free(buf);
         progress_stop(&prog);
@@ -2449,11 +3626,12 @@ static int run_generate_one(const char *target_path, bool ignore_junk, bool quie
     if (st.is_reg) {
         Progress prog;
         progress_start(&prog, st.size, 1, false, quiet);
-        uint8_t *buf = xmalloc(READ_BUF_SIZE);
+        size_t bsz = adaptive_buf_size(st.size);
+        uint8_t *buf = xmalloc(bsz);
         Sha256Ctx ctx;
         sha256_ctx_create(&ctx);
         uint8_t hash_bin[HASH_BIN_LEN];
-        os_err_t err = hash_file_with_ctx(target_path, st.size, buf, &ctx, &prog, hash_bin);
+        os_err_t err = hash_file_at_with_ctx(-1, target_path, st.size, buf, bsz, &ctx, &prog, hash_bin);
         sha256_ctx_destroy(&ctx);
         free(buf);
         progress_stop(&prog);
@@ -2715,6 +3893,9 @@ static int run_check_manifest_mode(const char *manifest_path, bool quiet, int nu
         ci->entry.type = 'F';
         ci->entry.relpath = disp_path;
         ci->entry.fullpath = full_path;
+#if !defined(_WIN32)
+        ci->entry.dir_fd = -1;
+#endif
         memcpy(ci->expected, exp, HASH_BIN_LEN);
 
         PathStat st;
@@ -3536,6 +4717,7 @@ static int run_update_mode(void) {
 }
 
 int main(int argc, char **argv) {
+    boost_qos_self();
     init_colors();
     sha256_global_init();
 

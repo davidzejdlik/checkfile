@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.2.0 — 2026-12-12
+
+### Performance & Engine Optimizations
+- **macOS (`arm64` & `x86_64`)**:
+  - `getattrlistbulk()` kernel bulk directory scanning with automatic `fdopendir` / `readdir` fallback on non-APFS volumes (exFAT/SMB).
+  - Capped `openat()` directory-FD pool (`MAX_CACHED_DIR_FDS = 48`) so workers open files relative to parent descriptors without re-walking full paths.
+  - Inline 2-way interleaved ARMv8.0-A hardware SHA-256 (`sha256_armv8_x2`) on Apple Silicon (`arm64` + `FEAT_SHA256`) and `QOS_CLASS_USER_INTERACTIVE` Performance-core scheduling.
+- **Windows & Linux (`x86_64`)**:
+  - Runtime CPUID-dispatched `SHA-NI` (`sha256rnds2` / `sha256msg1` / `sha256msg2`) both single-stream (`Sha256Ctx`) and 2-way interleaved (`sha256_shani_x2`), eliminating per-file `BCrypt` / `EVP` handle overhead on modern Intel and AMD CPUs while automatically falling back on older CPUs.
+  - Zero-heap stack UTF-16 conversion buffer (`win_open_path_buf`) on Windows for paths under 240 characters, preserving `\\?\` long-path support.
+- **Cross-platform (`macOS`, `Windows`, `Linux`)**:
+  - Lock-free 64-bit atomic CAS double-ended work queue (`bounds` in `HashPool`), 64 KiB bump-allocator string arena (`StrArenaBlock`), and adaptive L2-sized `256 KiB` read buffers (`adaptive_buf_size`).
+
 ## v1.1.1 — 2026-12-12
 
 ### Fixes
