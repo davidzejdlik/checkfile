@@ -60,6 +60,16 @@ try {
     # Version & help
     Expect-Exit 0 "version flag" @("--version")
     Expect-Exit 0 "help flag" @("--help")
+    $HelpOut = (& $Bin --help) -join "`n"
+    if ($HelpOut -match "--update") {
+        Write-Host "PASS: help includes --update"
+        $script:Pass++
+    } else {
+        Write-Host "FAIL: help does not mention --update" -ForegroundColor Red
+        $script:Fail++
+    }
+    Expect-Exit 2 "update rejects conflicting -g flag" @("-g", "--update")
+    Expect-Exit 2 "update rejects positional args" @("--update", (Join-Path $Src "a.txt"))
     Expect-Exit 2 "missing args" @()
     Expect-Exit 2 "nonexistent source" @((Join-Path $Tmp "nope.bin"), (Join-Path $Src "a.txt"))
 

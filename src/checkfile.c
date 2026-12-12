@@ -8,17 +8,23 @@
 #  include <windows.h>
 #  include <bcrypt.h>
 #  include <shellapi.h>
+#  include <winhttp.h>
 #  include <winioctl.h>
 #  include <process.h>
 #  include <io.h>
 #  ifdef _MSC_VER
 #    pragma comment(lib, "bcrypt.lib")
 #    pragma comment(lib, "shell32.lib")
+#    pragma comment(lib, "winhttp.lib")
+#  endif
+#  ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+#    define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
 #  endif
 #else
 #  if defined(__APPLE__)
 #    define _DARWIN_C_SOURCE
 #    include <CommonCrypto/CommonDigest.h>
+#    include <mach-o/dyld.h>
 #  else
 #    define _POSIX_C_SOURCE 200809L
 #    include <openssl/evp.h>
@@ -27,7 +33,9 @@
 #  include <fcntl.h>
 #  include <pthread.h>
 #  include <stdatomic.h>
+#  include <sys/ioctl.h>
 #  include <sys/stat.h>
+#  include <sys/wait.h>
 #  include <unistd.h>
 #endif
 
@@ -40,7 +48,10 @@
 #include <string.h>
 #include <time.h>
 
-#define CHECKFILE_VERSION "1.0.0"
+#ifndef CHECKFILE_VERSION
+#  define CHECKFILE_VERSION "1.1.0"
+#endif
+#define CHECKFILE_REPO "davidzejdlik/checkfile"
 #define HASH_BIN_LEN 32
 #define HASH_HEX_LEN 64
 #define READ_BUF_SIZE (1024 * 1024) /* 1 MiB per worker thread */
@@ -240,6 +251,7 @@ static void usage(FILE *out) {
         "  checkfile [options] <source> <sha256>      Compare a file or folder against a 64-char SHA-256 hash\n"
         "  checkfile -g [options] <path> [path ...]   Generate .sha256 checksum file(s) in the target directory\n"
         "  checkfile -c [options] <file.sha256>       Verify file(s) listed in a .sha256 checksum file\n"
+        "  checkfile --update                         Update checkfile to the latest GitHub release\n"
         "\n"
         "Options:\n"
         "  -g, --generate          Generate <file>.sha256 (or <folder>/checksums.sha256)\n"
@@ -248,11 +260,12 @@ static void usage(FILE *out) {
         "  -f, --full              Always hash every file even when sizes/entries differ\n"
         "  -j, --jobs <N>          Number of parallel hashing threads (default: CPU count)\n"
         "  -q, --quiet             Disable live progress bar\n"
+        "  -U, --update            Update checkfile to the latest release from GitHub\n"
         "  -V, --version           Show version\n"
         "  -h, --help              Show this help message\n"
         "\n"
         "Exit codes:\n"
-        "  0  Checksums match (or generated successfully)\n"
+        "  0  Checksums match (or generated / updated successfully)\n"
         "  1  Checksums do not match\n"
         "  2  Invalid usage or unreadable file/folder\n"
     );
@@ -876,7 +889,63 @@ typedef struct {
     bool stop_flag;
 } Progress;
 
+static int get_terminal_width(void) {
+#if defined(_WIN32)
+    HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
+    if (hErr && hErr != INVALID_HANDLE_VALUE) {
+        CONSOLE_SCREEN_BUFFER_INFO csbi;
+        if (GetConsoleScreenBufferInfo(hErr, &csbi)) {
+            int w = (int)(csbi.srWindow.Right - csbi.srWindow.Left + 1);
+            if (w > 0) return w;
+        }
+    }
+    return 80;
+#else
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    if (ioctl(STDERR_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+        return (int)ws.ws_col;
+    }
+    const char *cols = getenv("COLUMNS");
+    if (cols && cols[0] != '\0') {
+        char *endp = NULL;
+        long v = strtol(cols, &endp, 10);
+        if (endp && *endp == '\0' && v > 0 && v < 10000) {
+            return (int)v;
+        }
+    }
+    return 80;
+#endif
+}
+
+static size_t utf8_display_cols(const char *s) {
+    size_t cols = 0;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        if (((unsigned char)s[i] & 0xC0) != 0x80) {
+            cols++;
+        }
+    }
+    return cols;
+}
+
+static size_t calc_progress_text_cols(size_t pct_len,
+                                      bool show_bytes, size_t bytes_len,
+                                      bool show_spd, size_t spd_len,
+                                      bool show_files, size_t files_len,
+                                      bool show_eta, size_t eta_len) {
+    size_t cols = pct_len;
+    if (show_bytes) cols += 3 + bytes_len;
+    if (show_spd)   cols += 3 + spd_len;
+    if (show_files) cols += 3 + files_len;
+    if (show_eta)   cols += 3 + eta_len;
+    return cols;
+}
+
 static void render_progress_frame(Progress *p, double speed_bps) {
+    int term_cols = get_terminal_width();
+    int max_cols = term_cols - 1;
+    if (max_cols < 12) return;
+
     uint64_t done = a_u64_load(&p->bytes_done);
     size_t fdone = a_sz_load(&p->files_done);
     if (done > p->total_bytes && p->total_bytes > 0) done = p->total_bytes;
@@ -890,51 +959,100 @@ static void render_progress_frame(Progress *p, double speed_bps) {
     if (frac < 0.0) frac = 0.0;
     if (frac > 1.0) frac = 1.0;
 
-    int filled = (int)(frac * BAR_WIDTH + 0.5);
-    if (filled > BAR_WIDTH) filled = BAR_WIDTH;
-
-    char bar_filled[BAR_WIDTH * 4 + 1];
-    char bar_empty[BAR_WIDTH * 4 + 1];
-    size_t fp = 0, ep = 0;
-    for (int i = 0; i < filled; i++) {
-        memcpy(bar_filled + fp, "\xe2\x96\x88", 3); /* █ */
-        fp += 3;
-    }
-    bar_filled[fp] = '\0';
-    for (int i = filled; i < BAR_WIDTH; i++) {
-        memcpy(bar_empty + ep, "\xe2\x96\x91", 3); /* ░ */
-        ep += 3;
-    }
-    bar_empty[ep] = '\0';
-
     char done_s[32], tot_s[32], spd_s[32];
     format_size(done, done_s, sizeof(done_s));
     format_size(p->total_bytes, tot_s, sizeof(tot_s));
     format_speed(speed_bps, spd_s, sizeof(spd_s));
+
+    char pct_s[16];
+    snprintf(pct_s, sizeof(pct_s), "%3.0f%%", frac * 100.0);
+
+    char bytes_s[72];
+    snprintf(bytes_s, sizeof(bytes_s), "%s / %s", done_s, tot_s);
+
+    char files_s[48] = "";
+    if (p->show_files && p->total_files > 2) {
+        snprintf(files_s, sizeof(files_s), "%zu/%zu files", fdone, p->total_files);
+    }
 
     char eta_s[48] = "";
     if (speed_bps > 1.0 && p->total_bytes > done) {
         double rem_sec = (double)(p->total_bytes - done) / speed_bps;
         char d[32];
         format_duration(rem_sec, d, sizeof(d));
-        snprintf(eta_s, sizeof(eta_s), " · ETA %s", d);
+        snprintf(eta_s, sizeof(eta_s), "ETA %s", d);
     }
 
-    if (p->show_files && p->total_files > 2) {
-        fprintf(stderr, "\r\033[K%s%s%s%s%s %s%3.0f%%%s · %s / %s · %s%s%s · %s%zu/%zu files%s%s",
-                E_CYAN, bar_filled, E_RESET, E_DIM, bar_empty,
-                E_BOLD, frac * 100.0, E_RESET,
-                done_s, tot_s,
-                E_BOLD, spd_s, E_RESET,
-                E_DIM, fdone, p->total_files, eta_s, E_RESET);
-    } else {
-        fprintf(stderr, "\r\033[K%s%s%s%s%s %s%3.0f%%%s · %s / %s · %s%s%s%s%s%s",
-                E_CYAN, bar_filled, E_RESET, E_DIM, bar_empty,
-                E_BOLD, frac * 100.0, E_RESET,
-                done_s, tot_s,
-                E_BOLD, spd_s, E_RESET,
-                E_DIM, eta_s, E_RESET);
+    size_t pct_len   = utf8_display_cols(pct_s);
+    size_t bytes_len = utf8_display_cols(bytes_s);
+    size_t spd_len   = utf8_display_cols(spd_s);
+    size_t files_len = utf8_display_cols(files_s);
+    size_t eta_len   = utf8_display_cols(eta_s);
+
+    bool show_bytes = true;
+    bool show_spd   = true;
+    bool show_files = (files_s[0] != '\0');
+    bool show_eta   = (eta_s[0] != '\0');
+
+    size_t text_cols = calc_progress_text_cols(
+        pct_len, show_bytes, bytes_len, show_spd, spd_len, show_files, files_len, show_eta, eta_len);
+    int bar_w = (int)max_cols - (int)text_cols - 1;
+
+    if (bar_w < 8 && show_eta) {
+        show_eta = false;
+        text_cols = calc_progress_text_cols(
+            pct_len, show_bytes, bytes_len, show_spd, spd_len, show_files, files_len, show_eta, eta_len);
+        bar_w = (int)max_cols - (int)text_cols - 1;
     }
+    if (bar_w < 8 && show_files) {
+        show_files = false;
+        text_cols = calc_progress_text_cols(
+            pct_len, show_bytes, bytes_len, show_spd, spd_len, show_files, files_len, show_eta, eta_len);
+        bar_w = (int)max_cols - (int)text_cols - 1;
+    }
+    if (bar_w < 8) {
+        bar_w = 0;
+        if ((int)text_cols > max_cols && show_bytes) {
+            show_bytes = false;
+            text_cols = calc_progress_text_cols(
+                pct_len, show_bytes, bytes_len, show_spd, spd_len, show_files, files_len, show_eta, eta_len);
+        }
+        if ((int)text_cols > max_cols && show_spd) {
+            show_spd = false;
+        }
+    } else if (bar_w > BAR_WIDTH) {
+        bar_w = BAR_WIDTH;
+    }
+
+    fprintf(stderr, "\r\033[2K");
+    if (bar_w > 0) {
+        int filled = (int)(frac * bar_w + 0.5);
+        if (filled > bar_w) filled = bar_w;
+
+        char bar_filled[BAR_WIDTH * 4 + 1];
+        char bar_empty[BAR_WIDTH * 4 + 1];
+        size_t fp = 0, ep = 0;
+        for (int i = 0; i < filled; i++) {
+            memcpy(bar_filled + fp, "\xe2\x96\x88", 3); /* █ */
+            fp += 3;
+        }
+        bar_filled[fp] = '\0';
+        for (int i = filled; i < bar_w; i++) {
+            memcpy(bar_empty + ep, "\xe2\x96\x91", 3); /* ░ */
+            ep += 3;
+        }
+        bar_empty[ep] = '\0';
+
+        fprintf(stderr, "%s%s%s%s%s%s ",
+                E_CYAN, bar_filled, E_RESET, E_DIM, bar_empty, E_RESET);
+    }
+
+    fprintf(stderr, "%s%s%s", E_BOLD, pct_s, E_RESET);
+    if (show_bytes) fprintf(stderr, " · %s", bytes_s);
+    if (show_spd)   fprintf(stderr, " · %s%s%s", E_BOLD, spd_s, E_RESET);
+    if (show_files) fprintf(stderr, " · %s%s%s", E_DIM, files_s, E_RESET);
+    if (show_eta)   fprintf(stderr, " · %s%s%s", E_DIM, eta_s, E_RESET);
+
     fflush(stderr);
     p->bar_drawn = true;
 }
@@ -1044,7 +1162,7 @@ static void progress_stop(Progress *p) {
         os_mutex_destroy(&p->mu);
         p->active = false;
         if (p->bar_drawn) {
-            fprintf(stderr, "\r\033[K");
+            fprintf(stderr, "\r\033[2K");
             fflush(stderr);
             p->bar_drawn = false;
         }
@@ -1444,7 +1562,9 @@ static void *scan_thread_fn(void *arg) {
 #endif
 
 /* ---------------------------------------------------------------------------
- * Lock-free multithreaded file hashing pool (LPT-scheduled: largest first)
+ * Hybrid double-ended multithreaded file hashing pool
+ * Even workers pop largest-first (head) to avoid tail stragglers;
+ * Odd workers pop smallest-first (tail) so file counts advance smoothly.
  * --------------------------------------------------------------------------- */
 typedef struct {
     Entry *entry;
@@ -1455,11 +1575,18 @@ typedef struct {
     HashTask *tasks;
     size_t count;
     Progress *prog;
-    atomic_sz_t next_idx;
+    os_mutex_t queue_mu;
+    size_t head;
+    size_t tail;
     atomic_i32_t err_code;
     os_mutex_t err_mu;
     char *err_path;
 } HashPool;
+
+typedef struct {
+    HashPool *pool;
+    bool from_tail;
+} WorkerArg;
 
 static int cmp_task_size_desc(const void *a, const void *b) {
     const HashTask *ta = (const HashTask *)a;
@@ -1469,7 +1596,8 @@ static int cmp_task_size_desc(const void *a, const void *b) {
     return 0;
 }
 
-static void run_worker_loop(HashPool *pool) {
+static void run_worker_loop(WorkerArg *wa) {
+    HashPool *pool = wa->pool;
     uint8_t *buf = xmalloc(READ_BUF_SIZE);
     Sha256Ctx ctx;
     sha256_ctx_create(&ctx);
@@ -1478,8 +1606,13 @@ static void run_worker_loop(HashPool *pool) {
         if (a_i32_load(&pool->err_code) != 0) {
             break;
         }
-        size_t idx = a_sz_fetch_add(&pool->next_idx, 1);
-        if (idx >= pool->count) break;
+        os_mutex_lock(&pool->queue_mu);
+        if (pool->head >= pool->tail) {
+            os_mutex_unlock(&pool->queue_mu);
+            break;
+        }
+        size_t idx = wa->from_tail ? (--pool->tail) : (pool->head++);
+        os_mutex_unlock(&pool->queue_mu);
 
         Entry *e = pool->tasks[idx].entry;
         os_err_t rc = hash_file_with_ctx(e->fullpath, e->size, buf, &ctx, pool->prog, e->hash);
@@ -1505,12 +1638,12 @@ static void run_worker_loop(HashPool *pool) {
 
 #if defined(_WIN32)
 static unsigned __stdcall worker_thread_fn(void *arg) {
-    run_worker_loop((HashPool *)arg);
+    run_worker_loop((WorkerArg *)arg);
     return 0;
 }
 #else
 static void *worker_thread_fn(void *arg) {
-    run_worker_loop((HashPool *)arg);
+    run_worker_loop((WorkerArg *)arg);
     return NULL;
 }
 #endif
@@ -1532,26 +1665,33 @@ static os_err_t run_hash_pool(HashTask *tasks, size_t count, int num_jobs,
     pool.tasks = tasks;
     pool.count = count;
     pool.prog = prog;
-    a_sz_init(&pool.next_idx, 0);
+    os_mutex_init(&pool.queue_mu);
+    pool.head = 0;
+    pool.tail = count;
     a_i32_init(&pool.err_code, 0);
     os_mutex_init(&pool.err_mu);
     pool.err_path = NULL;
 
     if (nthreads == 1) {
-        run_worker_loop(&pool);
+        WorkerArg single_arg = { .pool = &pool, .from_tail = true };
+        run_worker_loop(&single_arg);
     } else {
         os_thread_t threads[MAX_THREADS];
+        WorkerArg args[MAX_THREADS];
         int started = 0;
         for (int i = 0; i < nthreads; i++) {
+            args[i].pool = &pool;
+            args[i].from_tail = (i % 2 == 1);
 #if defined(_WIN32)
-            uintptr_t h = _beginthreadex(NULL, 0, worker_thread_fn, &pool, 0, NULL);
+            uintptr_t h = _beginthreadex(NULL, 0, worker_thread_fn, &args[i], 0, NULL);
             if (h != 0) threads[started++] = (HANDLE)h;
 #else
-            if (pthread_create(&threads[started], NULL, worker_thread_fn, &pool) == 0) started++;
+            if (pthread_create(&threads[started], NULL, worker_thread_fn, &args[i]) == 0) started++;
 #endif
         }
         if (started == 0) {
-            run_worker_loop(&pool);
+            WorkerArg single_arg = { .pool = &pool, .from_tail = true };
+            run_worker_loop(&single_arg);
         } else {
             for (int i = 0; i < started; i++) {
 #if defined(_WIN32)
@@ -1564,6 +1704,7 @@ static os_err_t run_hash_pool(HashTask *tasks, size_t count, int num_jobs,
         }
     }
 
+    os_mutex_destroy(&pool.queue_mu);
     os_mutex_destroy(&pool.err_mu);
     int rc = a_i32_load(&pool.err_code);
     if (rc != 0) {
@@ -2570,11 +2711,696 @@ static int get_cpu_count(void) {
 #endif
 }
 
+/* ---------------------------------------------------------------------------
+ * Self-update (--update / -U / update)
+ * --------------------------------------------------------------------------- */
+static const char *get_release_asset_name(void) {
+#if defined(_WIN32)
+#  if defined(_M_ARM64) || defined(__aarch64__)
+    return "checkfile-windows-arm64.exe";
+#  else
+    return "checkfile-windows-x64.exe";
+#  endif
+#elif defined(__APPLE__)
+    return "checkfile-macos-universal";
+#elif defined(__linux__) && (defined(__x86_64__) || defined(__amd64__))
+    return "checkfile-linux-x64";
+#else
+    return NULL;
+#endif
+}
+
+static char *get_self_exe_path(void) {
+#if defined(_WIN32)
+    DWORD cap = 512;
+    for (;;) {
+        wchar_t *wbuf = xmalloc((size_t)cap * sizeof(wchar_t));
+        DWORD n = GetModuleFileNameW(NULL, wbuf, cap);
+        if (n == 0) {
+            free(wbuf);
+            return NULL;
+        }
+        if (n < cap - 1 && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            char *u8 = wide_to_utf8(wbuf);
+            free(wbuf);
+            return u8;
+        }
+        free(wbuf);
+        if (cap >= 32768) return NULL;
+        cap *= 2;
+    }
+#elif defined(__APPLE__)
+    uint32_t sz = 0;
+    (void)_NSGetExecutablePath(NULL, &sz);
+    char *raw = xmalloc(sz ? (size_t)sz : 1);
+    if (_NSGetExecutablePath(raw, &sz) != 0) {
+        free(raw);
+        return NULL;
+    }
+    char *resolved = realpath(raw, NULL);
+    free(raw);
+    return resolved;
+#else
+    size_t cap = 4096;
+    char *raw = xmalloc(cap);
+    ssize_t n = readlink("/proc/self/exe", raw, cap - 1);
+    if (n <= 0) {
+        free(raw);
+        return NULL;
+    }
+    raw[n] = '\0';
+    char *resolved = realpath(raw, NULL);
+    free(raw);
+    return resolved;
+#endif
+}
+
+#if defined(_WIN32)
+static void win_cleanup_old_exe(void) {
+    char *exe = get_self_exe_path();
+    if (!exe) return;
+    size_t len = strlen(exe);
+    char *old_path = xmalloc(len + 5);
+    memcpy(old_path, exe, len);
+    memcpy(old_path + len, ".old", 5);
+    wchar_t *wold = win_open_path(old_path);
+    DeleteFileW(wold);
+    free(wold);
+    free(old_path);
+    free(exe);
+}
+#endif
+
+static void parse_semver(const char *s, int out[3]) {
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    if (!s) return;
+    if (*s == 'v' || *s == 'V') s++;
+    for (int part = 0; part < 3 && *s != '\0'; part++) {
+        if (*s < '0' || *s > '9') break;
+        char *endp = NULL;
+        long v = strtol(s, &endp, 10);
+        if (endp == s) break;
+        out[part] = (v > 0 && v <= INT_MAX) ? (int)v : 0;
+        s = endp;
+        if (*s == '.') {
+            s++;
+        } else {
+            break;
+        }
+    }
+}
+
+static int compare_semver(const char *a, const char *b) {
+    int av[3], bv[3];
+    parse_semver(a, av);
+    parse_semver(b, bv);
+    for (int i = 0; i < 3; i++) {
+        if (av[i] < bv[i]) return -1;
+        if (av[i] > bv[i]) return 1;
+    }
+    return 0;
+}
+
+static bool is_valid_tag(const char *tag) {
+    size_t len = strlen(tag);
+    if (len == 0 || len > 64) return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)tag[i];
+        bool ok = (c >= 'A' && c <= 'Z') ||
+                  (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static const char *extract_tag_from_url(const char *url) {
+    const char *last = NULL;
+    const char *p = url;
+    while ((p = strstr(p, "/tag/")) != NULL) {
+        last = p + 5;
+        p += 5;
+    }
+    return last;
+}
+
+#if defined(_WIN32)
+static bool win_http_request(const char *url, bool allow_redirects, DWORD *out_status,
+                             char *out_location, size_t loc_sz,
+                             char **out_body, size_t *out_body_len,
+                             const char *dest_file_path, os_err_t *out_err) {
+    if (out_status) *out_status = 0;
+    if (out_location && loc_sz > 0) out_location[0] = '\0';
+    if (out_body) *out_body = NULL;
+    if (out_body_len) *out_body_len = 0;
+    if (out_err) *out_err = OS_ERR_OK;
+
+    wchar_t *wurl = utf8_to_wide(url);
+    wchar_t host[256];
+    wchar_t url_path[2048];
+    URL_COMPONENTSW uc;
+    memset(&uc, 0, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = (DWORD)(sizeof(host) / sizeof(host[0]));
+    uc.lpszUrlPath = url_path;
+    uc.dwUrlPathLength = (DWORD)(sizeof(url_path) / sizeof(url_path[0]));
+
+    if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) {
+        if (out_err) *out_err = GetLastError();
+        free(wurl);
+        return false;
+    }
+    free(wurl);
+
+    HINTERNET hSess = WinHttpOpen(
+        L"checkfile-updater/" CHECKFILE_VERSION,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0);
+    if (!hSess) {
+        hSess = WinHttpOpen(
+            L"checkfile-updater/" CHECKFILE_VERSION,
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0);
+    }
+    if (!hSess) {
+        if (out_err) *out_err = GetLastError();
+        return false;
+    }
+
+    WinHttpSetTimeouts(hSess, 15000, 15000, 30000, 30000);
+
+    HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
+    if (!hConn) {
+        if (out_err) *out_err = GetLastError();
+        WinHttpCloseHandle(hSess);
+        return false;
+    }
+
+    DWORD req_flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hReq = WinHttpOpenRequest(
+        hConn, L"GET", url_path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags);
+    if (!hReq) {
+        if (out_err) *out_err = GetLastError();
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSess);
+        return false;
+    }
+
+    if (!allow_redirects) {
+        DWORD disable = WINHTTP_DISABLE_REDIRECTS;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
+    }
+
+    bool ok = false;
+    if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(hReq, NULL)) {
+        if (out_err) *out_err = GetLastError();
+        goto done;
+    }
+
+    DWORD status = 0;
+    DWORD ssz = sizeof(status);
+    if (!WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &ssz, WINHTTP_NO_HEADER_INDEX)) {
+        if (out_err) *out_err = GetLastError();
+        goto done;
+    }
+    if (out_status) *out_status = status;
+
+    if (out_location && loc_sz > 0) {
+        wchar_t wloc[2048];
+        DWORD wloc_bytes = sizeof(wloc) - sizeof(wchar_t);
+        if (WinHttpQueryHeaders(hReq, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                                wloc, &wloc_bytes, WINHTTP_NO_HEADER_INDEX)) {
+            wloc[wloc_bytes / sizeof(wchar_t)] = L'\0';
+            char *u8 = wide_to_utf8(wloc);
+            snprintf(out_location, loc_sz, "%s", u8);
+            free(u8);
+        }
+    }
+
+    if (dest_file_path != NULL) {
+        if (status != 200) {
+            goto done;
+        }
+        wchar_t *wdest = win_open_path(dest_file_path);
+        HANDLE hf = CreateFileW(wdest, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        free(wdest);
+        if (hf == INVALID_HANDLE_VALUE) {
+            if (out_err) *out_err = GetLastError();
+            goto done;
+        }
+        uint8_t chunk[65536];
+        bool write_ok = true;
+        for (;;) {
+            DWORD nread = 0;
+            if (!WinHttpReadData(hReq, chunk, sizeof(chunk), &nread)) {
+                if (out_err) *out_err = GetLastError();
+                write_ok = false;
+                break;
+            }
+            if (nread == 0) break;
+            DWORD nwritten = 0;
+            if (!WriteFile(hf, chunk, nread, &nwritten, NULL) || nwritten != nread) {
+                if (out_err) *out_err = GetLastError();
+                write_ok = false;
+                break;
+            }
+        }
+        CloseHandle(hf);
+        ok = write_ok;
+    } else if (out_body != NULL) {
+        if (status != 200) {
+            goto done;
+        }
+        size_t cap = 1024;
+        size_t len = 0;
+        char *buf = xmalloc(cap);
+        for (;;) {
+            DWORD nread = 0;
+            char chunk[4096];
+            if (!WinHttpReadData(hReq, chunk, sizeof(chunk), &nread)) {
+                if (out_err) *out_err = GetLastError();
+                free(buf);
+                buf = NULL;
+                goto done;
+            }
+            if (nread == 0) break;
+            if (len + (size_t)nread + 1 > cap) {
+                while (len + (size_t)nread + 1 > cap) {
+                    if (cap > (size_t)(1024 * 1024)) {
+                        free(buf);
+                        buf = NULL;
+                        goto done;
+                    }
+                    cap *= 2;
+                }
+                buf = xrealloc(buf, cap);
+            }
+            memcpy(buf + len, chunk, (size_t)nread);
+            len += (size_t)nread;
+        }
+        buf[len] = '\0';
+        *out_body = buf;
+        if (out_body_len) *out_body_len = len;
+        ok = true;
+    } else {
+        ok = true;
+    }
+
+done:
+    WinHttpCloseHandle(hReq);
+    WinHttpCloseHandle(hConn);
+    WinHttpCloseHandle(hSess);
+    return ok;
+}
+
+static bool fetch_latest_tag(char *out_tag, size_t tag_sz, char *err_msg, size_t err_sz) {
+    char url[256];
+    snprintf(url, sizeof(url), "https://github.com/%s/releases/latest", CHECKFILE_REPO);
+    DWORD status = 0;
+    char loc[2048];
+    os_err_t werr = 0;
+    if (!win_http_request(url, false, &status, loc, sizeof(loc), NULL, NULL, NULL, &werr)) {
+        char ebuf[256];
+        snprintf(err_msg, err_sz, "HTTP request failed (%s)", os_strerror_buf(werr, ebuf, sizeof(ebuf)));
+        return false;
+    }
+    if (status < 300 || status >= 400 || loc[0] == '\0') {
+        snprintf(err_msg, err_sz, "Unexpected HTTP status %lu from GitHub releases", (unsigned long)status);
+        return false;
+    }
+    const char *tag = extract_tag_from_url(loc);
+    if (!tag) {
+        snprintf(err_msg, err_sz, "Could not parse release tag from redirect location");
+        return false;
+    }
+    snprintf(out_tag, tag_sz, "%s", tag);
+    size_t n = strlen(out_tag);
+    while (n > 0 && (out_tag[n - 1] == '\r' || out_tag[n - 1] == '\n' ||
+                     out_tag[n - 1] == ' ' || out_tag[n - 1] == '/')) {
+        out_tag[--n] = '\0';
+    }
+    return is_valid_tag(out_tag);
+}
+
+static bool fetch_url_text(const char *url, char **out_text, char *err_msg, size_t err_sz) {
+    DWORD status = 0;
+    os_err_t werr = 0;
+    if (!win_http_request(url, true, &status, NULL, 0, out_text, NULL, NULL, &werr)) {
+        if (status != 0 && status != 200) {
+            snprintf(err_msg, err_sz, "HTTP %lu downloading %s", (unsigned long)status, url);
+        } else {
+            char ebuf[256];
+            snprintf(err_msg, err_sz, "HTTP request failed (%s)", os_strerror_buf(werr, ebuf, sizeof(ebuf)));
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool download_url_to_file(const char *url, const char *dest_path, char *err_msg, size_t err_sz) {
+    DWORD status = 0;
+    os_err_t werr = 0;
+    if (!win_http_request(url, true, &status, NULL, 0, NULL, NULL, dest_path, &werr)) {
+        if (status != 0 && status != 200) {
+            snprintf(err_msg, err_sz, "HTTP %lu downloading %s", (unsigned long)status, url);
+        } else {
+            char ebuf[256];
+            snprintf(err_msg, err_sz, "Download failed (%s)", os_strerror_buf(werr, ebuf, sizeof(ebuf)));
+        }
+        return false;
+    }
+    return true;
+}
+
+#else /* POSIX (macOS / Linux) using curl via fork + execvp */
+
+static bool posix_run_curl(const char *const argv[], char **out_buf, size_t *out_len) {
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+
+    int pfd[2] = {-1, -1};
+    if (out_buf) {
+        if (pipe(pfd) != 0) return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (out_buf) {
+            close(pfd[0]);
+            close(pfd[1]);
+        }
+        return false;
+    }
+
+    if (pid == 0) {
+        if (out_buf) {
+            dup2(pfd[1], STDOUT_FILENO);
+            close(pfd[0]);
+            close(pfd[1]);
+        }
+        execvp("curl", (char *const *)argv);
+        _exit(127);
+    }
+
+    char *buf = NULL;
+    size_t len = 0;
+    bool read_err = false;
+    if (out_buf) {
+        close(pfd[1]);
+        size_t cap = 1024;
+        buf = xmalloc(cap);
+        for (;;) {
+            if (len + 512 > cap) {
+                if (cap > (size_t)(1024 * 1024)) {
+                    read_err = true;
+                    break;
+                }
+                cap *= 2;
+                buf = xrealloc(buf, cap);
+            }
+            ssize_t n = read(pfd[0], buf + len, cap - len - 1);
+            if (n > 0) {
+                len += (size_t)n;
+            } else if (n == 0) {
+                break;
+            } else if (errno != EINTR) {
+                read_err = true;
+                break;
+            }
+        }
+        close(pfd[0]);
+        buf[len] = '\0';
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            free(buf);
+            return false;
+        }
+    }
+
+    if (read_err || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        free(buf);
+        return false;
+    }
+
+    if (out_buf) *out_buf = buf;
+    if (out_len) *out_len = len;
+    return true;
+}
+
+static bool fetch_latest_tag(char *out_tag, size_t tag_sz, char *err_msg, size_t err_sz) {
+    char url[256];
+    snprintf(url, sizeof(url), "https://github.com/%s/releases/latest", CHECKFILE_REPO);
+    const char *argv[] = {
+        "curl", "-fsSLI", "-o", "/dev/null", "-w", "%{url_effective}", url, NULL
+    };
+    char *resp = NULL;
+    if (!posix_run_curl(argv, &resp, NULL)) {
+        snprintf(err_msg, err_sz, "Failed to query latest release from GitHub (is curl installed and online?)");
+        return false;
+    }
+    const char *tag = extract_tag_from_url(resp);
+    if (!tag) {
+        free(resp);
+        snprintf(err_msg, err_sz, "Could not parse release tag from GitHub redirect");
+        return false;
+    }
+    snprintf(out_tag, tag_sz, "%s", tag);
+    free(resp);
+    size_t n = strlen(out_tag);
+    while (n > 0 && (out_tag[n - 1] == '\r' || out_tag[n - 1] == '\n' ||
+                     out_tag[n - 1] == ' ' || out_tag[n - 1] == '/')) {
+        out_tag[--n] = '\0';
+    }
+    if (!is_valid_tag(out_tag)) {
+        snprintf(err_msg, err_sz, "Received invalid release tag from GitHub");
+        return false;
+    }
+    return true;
+}
+
+static bool fetch_url_text(const char *url, char **out_text, char *err_msg, size_t err_sz) {
+    const char *argv[] = { "curl", "-fsSL", url, NULL };
+    if (!posix_run_curl(argv, out_text, NULL)) {
+        snprintf(err_msg, err_sz, "Failed to download %s", url);
+        return false;
+    }
+    return true;
+}
+
+static bool download_url_to_file(const char *url, const char *dest_path, char *err_msg, size_t err_sz) {
+    const char *argv[] = { "curl", "-fsSL", "-o", dest_path, url, NULL };
+    if (!posix_run_curl(argv, NULL, NULL)) {
+        snprintf(err_msg, err_sz, "Failed to download %s", url);
+        return false;
+    }
+    return true;
+}
+
+#endif
+
+static void remove_file_utf8(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wp = win_open_path(path);
+    DeleteFileW(wp);
+    free(wp);
+#else
+    unlink(path);
+#endif
+}
+
+static int run_update_mode(void) {
+    const char *asset = get_release_asset_name();
+    if (!asset) {
+        fprintf(stderr, "%sError:%s Self-update is not supported on this platform/architecture.\n", C_RED, C_RESET);
+        return 2;
+    }
+
+    printf("%sChecking for updates...%s\n", C_DIM, C_RESET);
+
+    char tag[65];
+    char err_msg[512];
+    err_msg[0] = '\0';
+    if (!fetch_latest_tag(tag, sizeof(tag), err_msg, sizeof(err_msg))) {
+        fprintf(stderr, "%sError:%s %s\n", C_RED, C_RESET, err_msg[0] ? err_msg : "Failed to check latest release");
+        return 2;
+    }
+
+    if (compare_semver(tag, CHECKFILE_VERSION) <= 0) {
+        printf("%s%s✓%s checkfile %s is already up to date.\n", C_GREEN, C_BOLD, C_RESET, CHECKFILE_VERSION);
+        return 0;
+    }
+
+    char *exe_path = get_self_exe_path();
+    if (!exe_path) {
+        fprintf(stderr, "%sError:%s Could not determine executable path for self-update.\n", C_RED, C_RESET);
+        return 2;
+    }
+
+    char bin_url[512], sha_url[512];
+    snprintf(bin_url, sizeof(bin_url),
+             "https://github.com/%s/releases/download/%s/%s", CHECKFILE_REPO, tag, asset);
+    snprintf(sha_url, sizeof(sha_url),
+             "https://github.com/%s/releases/download/%s/%s.sha256", CHECKFILE_REPO, tag, asset);
+
+    printf("Updating checkfile: v%s → %s...\n", CHECKFILE_VERSION, tag);
+
+    char *sha_text = NULL;
+    if (!fetch_url_text(sha_url, &sha_text, err_msg, sizeof(err_msg))) {
+        fprintf(stderr, "%sError:%s %s\n", C_RED, C_RESET, err_msg);
+        free(exe_path);
+        return 2;
+    }
+
+    char sha_prefix[HASH_HEX_LEN + 1];
+    if (strlen(sha_text) < HASH_HEX_LEN) {
+        fprintf(stderr, "%sError:%s Invalid checksum file returned from %s\n", C_RED, C_RESET, sha_url);
+        free(sha_text);
+        free(exe_path);
+        return 2;
+    }
+    memcpy(sha_prefix, sha_text, HASH_HEX_LEN);
+    sha_prefix[HASH_HEX_LEN] = '\0';
+    char delim = sha_text[HASH_HEX_LEN];
+    free(sha_text);
+
+    if (!is_sha256_hex(sha_prefix) ||
+        (delim != '\0' && delim != ' ' && delim != '\t' && delim != '\r' && delim != '\n')) {
+        fprintf(stderr, "%sError:%s Malformed SHA-256 checksum in %s\n", C_RED, C_RESET, sha_url);
+        free(exe_path);
+        return 2;
+    }
+    char expected_hex[HASH_HEX_LEN + 1];
+    lowercase_hex(sha_prefix, expected_hex);
+
+    size_t exe_len = strlen(exe_path);
+    char *tmp_path = xmalloc(exe_len + 5);
+    memcpy(tmp_path, exe_path, exe_len);
+    memcpy(tmp_path + exe_len, ".new", 5);
+
+    if (!download_url_to_file(bin_url, tmp_path, err_msg, sizeof(err_msg))) {
+        fprintf(stderr, "%sError:%s %s\n", C_RED, C_RESET, err_msg);
+        remove_file_utf8(tmp_path);
+        free(tmp_path);
+        free(exe_path);
+        return 2;
+    }
+
+    uint8_t *buf = xmalloc(READ_BUF_SIZE);
+    Sha256Ctx ctx;
+    sha256_ctx_create(&ctx);
+    uint8_t actual_bin[HASH_BIN_LEN];
+    os_err_t herr = hash_file_with_ctx(tmp_path, 0, buf, &ctx, NULL, actual_bin);
+    sha256_ctx_destroy(&ctx);
+    free(buf);
+    if (herr != OS_ERR_OK) {
+        char ebuf[256];
+        fprintf(stderr, "%sError:%s Failed to hash downloaded binary: %s\n",
+                C_RED, C_RESET, os_strerror_buf(herr, ebuf, sizeof(ebuf)));
+        remove_file_utf8(tmp_path);
+        free(tmp_path);
+        free(exe_path);
+        return 2;
+    }
+
+    char actual_hex[HASH_HEX_LEN + 1];
+    bytes_to_hex(actual_bin, actual_hex);
+    if (strcmp(actual_hex, expected_hex) != 0) {
+        fprintf(stderr, "%sError:%s SHA-256 verification failed for downloaded binary!\n"
+                        "  expected: %s\n  actual:   %s\n",
+                C_RED, C_RESET, expected_hex, actual_hex);
+        remove_file_utf8(tmp_path);
+        free(tmp_path);
+        free(exe_path);
+        return 2;
+    }
+
+#if defined(_WIN32)
+    char *old_path = xmalloc(exe_len + 5);
+    memcpy(old_path, exe_path, exe_len);
+    memcpy(old_path + exe_len, ".old", 5);
+
+    wchar_t *wexe = win_open_path(exe_path);
+    wchar_t *wtmp = win_open_path(tmp_path);
+    wchar_t *wold = win_open_path(old_path);
+    DeleteFileW(wold);
+
+    if (!MoveFileExW(wexe, wold, MOVEFILE_REPLACE_EXISTING)) {
+        char ebuf[256];
+        fprintf(stderr, "%sError:%s Cannot replace %s (%s)\n",
+                C_RED, C_RESET, exe_path, os_strerror_buf(GetLastError(), ebuf, sizeof(ebuf)));
+        DeleteFileW(wtmp);
+        free(wexe);
+        free(wtmp);
+        free(wold);
+        free(old_path);
+        free(tmp_path);
+        free(exe_path);
+        return 2;
+    }
+    if (!MoveFileExW(wtmp, wexe, MOVEFILE_REPLACE_EXISTING)) {
+        char ebuf[256];
+        fprintf(stderr, "%sError:%s Failed to move new binary into place (%s)\n",
+                C_RED, C_RESET, os_strerror_buf(GetLastError(), ebuf, sizeof(ebuf)));
+        MoveFileExW(wold, wexe, MOVEFILE_REPLACE_EXISTING);
+        DeleteFileW(wtmp);
+        free(wexe);
+        free(wtmp);
+        free(wold);
+        free(old_path);
+        free(tmp_path);
+        free(exe_path);
+        return 2;
+    }
+    (void)MoveFileExW(wold, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+    free(wexe);
+    free(wtmp);
+    free(wold);
+    free(old_path);
+#else
+    if (chmod(tmp_path, 0755) != 0) {
+        fprintf(stderr, "%sError:%s Failed to mark %s executable: %s\n",
+                C_RED, C_RESET, tmp_path, strerror(errno));
+        unlink(tmp_path);
+        free(tmp_path);
+        free(exe_path);
+        return 2;
+    }
+    if (rename(tmp_path, exe_path) != 0) {
+        fprintf(stderr, "%sError:%s Cannot replace %s: %s\n",
+                C_RED, C_RESET, exe_path, strerror(errno));
+        unlink(tmp_path);
+        free(tmp_path);
+        free(exe_path);
+        return 2;
+    }
+#endif
+
+    printf("%s%s✓ Updated checkfile:%s v%s → %s %s(%s)%s\n",
+           C_GREEN, C_BOLD, C_RESET, CHECKFILE_VERSION, tag, C_DIM, exe_path, C_RESET);
+    free(tmp_path);
+    free(exe_path);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     init_colors();
     sha256_global_init();
 
 #if defined(_WIN32)
+    win_cleanup_old_exe();
     (void)argc;
     (void)argv;
     int wargc = 0;
@@ -2594,6 +3420,7 @@ int main(int argc, char **argv) {
 
     bool generate_mode = false;
     bool check_mode = false;
+    bool update_mode = false;
     bool ignore_junk = true;
     bool full_hash = false;
     bool quiet = false;
@@ -2619,6 +3446,8 @@ int main(int argc, char **argv) {
                 printf("checkfile %s\n", CHECKFILE_VERSION);
                 exit_code = 0;
                 goto cleanup;
+            } else if (strcmp(arg, "-U") == 0 || strcmp(arg, "--update") == 0) {
+                update_mode = true;
             } else if (strcmp(arg, "-g") == 0 || strcmp(arg, "--generate") == 0) {
                 generate_mode = true;
             } else if (strcmp(arg, "-c") == 0 || strcmp(arg, "--check") == 0) {
@@ -2655,6 +3484,27 @@ int main(int argc, char **argv) {
         } else {
             pos[pos_count++] = arg;
         }
+    }
+
+    if (!generate_mode && !check_mode && !update_mode &&
+        pos_count == 1 && strcmp(pos[0], "update") == 0) {
+        update_mode = true;
+        pos_count = 0;
+    }
+
+    if (update_mode) {
+        if (generate_mode || check_mode) {
+            fprintf(stderr, "%sError:%s Cannot combine --update with -g or -c.\n", C_RED, C_RESET);
+            exit_code = 2;
+            goto cleanup;
+        }
+        if (pos_count > 0) {
+            fprintf(stderr, "%sError:%s --update does not take file or folder arguments.\n", C_RED, C_RESET);
+            exit_code = 2;
+            goto cleanup;
+        }
+        exit_code = run_update_mode();
+        goto cleanup;
     }
 
     if (generate_mode && check_mode) {

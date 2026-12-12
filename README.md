@@ -89,6 +89,16 @@ Downloads `checkfile-windows-x64.exe` (or `arm64`) to `%LOCALAPPDATA%\checkfile\
 
 Download pre-built binaries for macOS (Universal), Windows (x64 & ARM64), and Linux (x64) from the [Releases page](https://github.com/davidzejdlik/checkfile/releases).
 
+### Updating
+
+Update to the latest GitHub release in place (with automatic SHA-256 verification) on macOS, Windows, and Linux:
+
+```bash
+checkfile --update
+```
+
+(`checkfile -U` and `checkfile update` also work.)
+
 ### Build from Source
 
 <details>
@@ -201,11 +211,12 @@ Options:
   -f, --full              Always hash every file even when sizes/entries differ
   -j, --jobs <N>          Number of parallel hashing threads (default: CPU count)
   -q, --quiet             Disable live progress bar
+  -U, --update            Update checkfile to the latest release from GitHub
   -V, --version           Show version
   -h, --help              Show help message
 
 Exit codes:
-  0  Checksums match (or generated successfully)
+  0  Checksums match (or generated / updated successfully)
   1  Checksums do not match
   2  Invalid usage or unreadable file/folder
 ```

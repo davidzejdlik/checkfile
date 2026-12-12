@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.0 — 2026-12-12
+
+### Fixes & Improvements
+- **Responsive non-wrapping progress bar**: Dynamically adapts bar width (`8–24` cells) and drops lower-priority segments (`ETA`, file count, bar, byte count) to fit within `terminal_width - 1` on `stderr`, and clears the entire row with `\r\033[2K` so narrow terminals and window resizes never leave stacked or diagonal progress-bar lines.
+- **Smooth live file-count progress (`N/M files`)**: Switched the worker pool from strict largest-first scheduling to a hybrid double-ended queue (even workers take largest-first to prevent tail stragglers; odd workers take smallest-first so file counts increment continuously alongside large media clips).
+- **Built-in self-updater (`--update` / `-U` / `update`)**: Checks GitHub Releases, downloads the platform binary + `.sha256`, verifies the SHA-256 digest natively, and atomically replaces the running executable (with WinHTTP + `.old` cleanup on Windows and `curl` + `realpath` on macOS/Linux).
+- **Windows installer (`scripts/install.ps1`) improvements**: Verifies `.sha256` checksums on download and broadcasts `WM_SETTINGCHANGE` after updating User `PATH` so newly opened terminals pick up `checkfile` immediately.
+
 ## v1.0.0 — 2026-12-12
 
 Initial cross-platform release of `checkfile`.

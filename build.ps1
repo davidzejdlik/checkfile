@@ -6,14 +6,14 @@ $Out  = Join-Path $Root "checkfile.exe"
 
 if (Get-Command cl.exe -ErrorAction SilentlyContinue) {
     Write-Host "Building with MSVC (cl.exe)..." -ForegroundColor Cyan
-    & cl.exe /nologo /O2 /W4 /utf-8 $Src /Fe:$Out /link bcrypt.lib shell32.lib
+    & cl.exe /nologo /O2 /W4 /utf-8 $Src /Fe:$Out /link bcrypt.lib shell32.lib winhttp.lib
     Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Root "checkfile.obj"), "checkfile.obj"
 } elseif (Get-Command clang -ErrorAction SilentlyContinue) {
     Write-Host "Building with Clang..." -ForegroundColor Cyan
-    & clang -O3 -Wall -Wextra $Src -o $Out -lbcrypt -lshell32
+    & clang -O3 -Wall -Wextra $Src -o $Out -lbcrypt -lshell32 -lwinhttp
 } elseif (Get-Command gcc -ErrorAction SilentlyContinue) {
     Write-Host "Building with GCC (MinGW)..." -ForegroundColor Cyan
-    & gcc -O3 -Wall -Wextra $Src -o $Out -lbcrypt -lshell32
+    & gcc -O3 -Wall -Wextra $Src -o $Out -lbcrypt -lshell32 -lwinhttp
 } else {
     throw "No C compiler found (install Visual Studio Build Tools, LLVM/Clang, or MinGW-w64)."
 }

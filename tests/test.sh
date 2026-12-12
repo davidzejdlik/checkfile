@@ -45,6 +45,15 @@ cp "$TMP/src/a.txt" "$TMP/dir_target/a.txt"
 # --- Version & help ---
 expect_exit 0 "version flag" --version
 expect_exit 0 "help flag" --help
+if "$BIN" --help | grep -q -- "--update"; then
+  echo "PASS: help includes --update"
+  pass=$((pass + 1))
+else
+  echo "FAIL: help does not mention --update" >&2
+  fail=$((fail + 1))
+fi
+expect_exit 2 "update rejects conflicting -g flag" -g --update
+expect_exit 2 "update rejects positional args" --update "$TMP/src/a.txt"
 expect_exit 2 "missing args"
 expect_exit 2 "nonexistent source" "$TMP/nope.bin" "$TMP/src/a.txt"
 
