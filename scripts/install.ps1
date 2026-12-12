@@ -30,7 +30,12 @@ try {
 $ShaUrl = "$Url.sha256"
 try {
     $ShaResp = (Invoke-WebRequest -Uri $ShaUrl -UseBasicParsing).Content
-    $ExpectedHash = ($ShaResp.Trim() -split '\s+')[0].ToLower()
+    if ($ShaResp -is [byte[]]) {
+        $ShaText = [System.Text.Encoding]::UTF8.GetString($ShaResp)
+    } else {
+        $ShaText = [string]$ShaResp
+    }
+    $ExpectedHash = ($ShaText.Trim() -split '\s+')[0].ToLower()
     if ($ExpectedHash -match '^[0-9a-f]{64}$') {
         $ActualHash = (Get-FileHash -Algorithm SHA256 -Path $TmpPath).Hash.ToLower()
         if ($ActualHash -ne $ExpectedHash) {
