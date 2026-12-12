@@ -713,6 +713,9 @@ static FILE *utf8_fopen(const char *path, const char *mode) {
 #ifndef IO_REPARSE_TAG_SYMLINK
 #define IO_REPARSE_TAG_SYMLINK 0xA000000CL
 #endif
+#ifndef MAXIMUM_REPARSE_DATA_LENGTH
+#define MAXIMUM_REPARSE_DATA_LENGTH (16 * 1024)
+#endif
 
 typedef struct {
     ULONG  ReparseTag;
@@ -730,7 +733,7 @@ typedef struct {
         struct {
             UCHAR DataBuffer[1];
         } GenericReparseBuffer;
-    };
+    } u;
 } CheckfileReparseBuffer;
 
 static char *win_read_symlink_utf8(const char *fullpath, os_err_t *out_err) {
@@ -753,15 +756,15 @@ static char *win_read_symlink_utf8(const char *fullpath, os_err_t *out_err) {
         return NULL;
     }
     CheckfileReparseBuffer *rb = (CheckfileReparseBuffer *)buf;
-    USHORT off = rb->SymbolicLinkReparseBuffer.PrintNameLength
-        ? rb->SymbolicLinkReparseBuffer.PrintNameOffset
-        : rb->SymbolicLinkReparseBuffer.SubstituteNameOffset;
-    USHORT len = rb->SymbolicLinkReparseBuffer.PrintNameLength
-        ? rb->SymbolicLinkReparseBuffer.PrintNameLength
-        : rb->SymbolicLinkReparseBuffer.SubstituteNameLength;
+    USHORT off = rb->u.SymbolicLinkReparseBuffer.PrintNameLength
+        ? rb->u.SymbolicLinkReparseBuffer.PrintNameOffset
+        : rb->u.SymbolicLinkReparseBuffer.SubstituteNameOffset;
+    USHORT len = rb->u.SymbolicLinkReparseBuffer.PrintNameLength
+        ? rb->u.SymbolicLinkReparseBuffer.PrintNameLength
+        : rb->u.SymbolicLinkReparseBuffer.SubstituteNameLength;
     size_t wchar_cnt = len / sizeof(WCHAR);
     WCHAR *tmp = xmalloc((wchar_cnt + 1) * sizeof(WCHAR));
-    memcpy(tmp, (BYTE *)rb->SymbolicLinkReparseBuffer.PathBuffer + off, wchar_cnt * sizeof(WCHAR));
+    memcpy(tmp, (BYTE *)rb->u.SymbolicLinkReparseBuffer.PathBuffer + off, wchar_cnt * sizeof(WCHAR));
     tmp[wchar_cnt] = L'\0';
     const WCHAR *src = tmp;
     if (wcsncmp(src, L"\\??\\", 4) == 0) src += 4;
