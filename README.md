@@ -89,6 +89,15 @@ Downloads `checkfile-windows-x64.exe` (or `arm64`) to `%LOCALAPPDATA%\checkfile\
 
 Download pre-built binaries for macOS (Universal), Windows (x64 & ARM64), and Linux (x64) from the [Releases page](https://github.com/davidzejdlik/checkfile/releases).
 
+### macOS GUI (`.dmg`)
+
+Prefer a point-and-click, drag-and-drop macOS app over the terminal? Build the universal (`arm64` + `x86_64`) **CheckFile ULTRA PRO MAX** `.app` and `.dmg` installer:
+
+```bash
+./gui/build_dmg.sh
+# Outputs: gui/dist/CheckFile-ULTRA-PRO-MAX-v1.2.0.dmg
+```
+
 ### Updating
 
 Update to the latest GitHub release in place (with automatic SHA-256 verification) on macOS, Windows, and Linux:
