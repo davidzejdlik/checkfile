@@ -43,7 +43,7 @@ Copy:   ba9654a37c60a79bb15c6938808d12e89b787a793c74264d01951ef64a3b9778  (/Volu
 
 ## Performance
 
-Measured on Apple Silicon (M1, 8 cores):
+### macOS (Apple Silicon M1, 8 cores)
 
 | Workload | Standard `shasum` / shell | `checkfile` | Speedup |
 | --- | ---: | ---: | ---: |
@@ -51,6 +51,17 @@ Measured on Apple Silicon (M1, 8 cores):
 | 8 × 64 MB files across 2 folders (1 GB read) | `0.83s` | **`0.11s`** (~9.1 GB/s) | **~7.5× faster** |
 | Two 256 MB identical files | `0.44s` | **`0.13s`** | **~3.4× faster** |
 | Two 256 MB files differing by 1 byte | `0.34s` | **`<0.01s`** | **>100× faster** |
+
+### Windows 11 (AMD Ryzen 7 9800X3D, 8 cores / 16 threads, 31.2 GB RAM)
+
+Verified directly on Windows 11 Home (Build 26300, 64-bit) with all 23 tests in [`tests/test.ps1`](tests/test.ps1) passing (`Passed: 23, Failed: 0`):
+
+| Workload | PowerShell `Get-FileHash` | `checkfile.exe` | Speedup |
+| --- | ---: | ---: | ---: |
+| 2,000 small files across 2 folders | `1.774s` | **`0.031s`** (`16 ms` hash) | **~57× faster** |
+| 8 × 64 MB files across 2 folders (1 GB read) | `0.947s` | **`0.075s`** (**21.40 GB/s**) | **~12.6× faster** |
+| Two 256 MB identical files (512 MB read) | `0.464s` | **`0.148s`** (**3.74 GB/s**) | **~3.1× faster** |
+| Two 256 MB files differing by 1 byte | `0.460s` | **`0.008s`** (size shortcut) | **~57× faster** |
 
 > **Tip for external USB drives / HDDs:** `checkfile` defaults to all CPU cores (`-j 8` etc.), which saturates NVMe SSDs. When verifying against a slower external USB SSD or spinning drive, passing `-j 2` can reduce head/bus contention.
 
