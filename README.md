@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Asuna-Yuuki69/checkfile/actions/workflows/ci.yml"><img src="https://github.com/Asuna-Yuuki69/checkfile/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/Asuna-Yuuki69/checkfile/releases"><img src="https://img.shields.io/github/v/release/Asuna-Yuuki69/checkfile?label=release" alt="Release"></a>
+  <a href="https://github.com/davidzejdlik/checkfile/actions/workflows/ci.yml"><img src="https://github.com/davidzejdlik/checkfile/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/davidzejdlik/checkfile/releases"><img src="https://img.shields.io/github/v/release/davidzejdlik/checkfile?label=release" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="Platforms">
 </p>
@@ -61,7 +61,7 @@ Measured on Apple Silicon (M1, 8 cores):
 ### macOS & Linux (one-line install)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Asuna-Yuuki69/checkfile/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/davidzejdlik/checkfile/main/scripts/install.sh | bash
 ```
 
 Installs the universal binary to `~/.local/bin/checkfile` (ensure `~/.local/bin` is in your `PATH`).
@@ -69,14 +69,14 @@ Installs the universal binary to `~/.local/bin/checkfile` (ensure `~/.local/bin`
 ### Windows (PowerShell one-line install)
 
 ```powershell
-irm https://raw.githubusercontent.com/Asuna-Yuuki69/checkfile/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/davidzejdlik/checkfile/main/scripts/install.ps1 | iex
 ```
 
 Downloads `checkfile-windows-x64.exe` (or `arm64`) to `%LOCALAPPDATA%\checkfile\checkfile.exe` and adds it to your user `PATH`.
 
 ### Manual Download
 
-Download pre-built binaries for macOS (Universal), Windows (x64 & ARM64), and Linux (x64) from the [Releases page](https://github.com/Asuna-Yuuki69/checkfile/releases).
+Download pre-built binaries for macOS (Universal), Windows (x64 & ARM64), and Linux (x64) from the [Releases page](https://github.com/davidzejdlik/checkfile/releases).
 
 ### Build from Source
 
@@ -84,7 +84,7 @@ Download pre-built binaries for macOS (Universal), Windows (x64 & ARM64), and Li
 <summary><strong>macOS</strong> (Xcode Command Line Tools)</summary>
 
 ```bash
-git clone https://github.com/Asuna-Yuuki69/checkfile.git
+git clone https://github.com/davidzejdlik/checkfile.git
 cd checkfile
 make
 make install   # symlinks to ~/.local/bin/checkfile
@@ -97,7 +97,7 @@ make test
 <summary><strong>Windows</strong> (MSVC, Clang, or MinGW-w64)</summary>
 
 ```powershell
-git clone https://github.com/Asuna-Yuuki69/checkfile.git
+git clone https://github.com/davidzejdlik/checkfile.git
 cd checkfile
 .\build.ps1
 .\tests\test.ps1 -Bin .\checkfile.exe
@@ -117,7 +117,7 @@ cmake --build build --config Release
 
 ```bash
 sudo apt install -y build-essential libssl-dev   # Debian/Ubuntu
-git clone https://github.com/Asuna-Yuuki69/checkfile.git
+git clone https://github.com/davidzejdlik/checkfile.git
 cd checkfile
 make
 make install
@@ -201,4 +201,4 @@ Exit codes:
 
 ## License
 
-[MIT](LICENSE) © 2026 Asuna-Yuuki69
+[MIT](LICENSE) © 2026 davidzejdlik

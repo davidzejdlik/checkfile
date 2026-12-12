@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$Repo = "Asuna-Yuuki69/checkfile"
+$Repo = "davidzejdlik/checkfile"
 $InstallDir = if ($env:CHECKFILE_INSTALL_DIR) { $env:CHECKFILE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "checkfile" }
 $BinPath = Join-Path $InstallDir "checkfile.exe"
 

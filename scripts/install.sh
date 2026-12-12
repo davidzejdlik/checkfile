@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="Asuna-Yuuki69/checkfile"
+REPO="davidzejdlik/checkfile"
 INSTALL_DIR="${CHECKFILE_INSTALL_DIR:-$HOME/.local/bin}"
 BIN_PATH="$INSTALL_DIR/checkfile"
 
