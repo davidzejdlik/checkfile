@@ -37,10 +37,42 @@ private enum CringeSound {
 
 // MARK: - Modes & Output Parsing
 
+enum HashAlgorithm: String, CaseIterable, Identifiable {
+    case sha256 = "sha256"
+    case blake3 = "blake3"
+    case xxh3   = "xxh3"
+
+    var id: String { rawValue }
+
+    var buttonLabel: String {
+        switch self {
+        case .sha256: return "SHA-256 🔒"
+        case .blake3: return "BLAKE3 ⚡🔒"
+        case .xxh3:   return "XXH3-128 🚀💀"
+        }
+    }
+
+    var hypeLine: String {
+        switch self {
+        case .sha256: return "CLASSIC HARDWARE CRYPTO • UNIVERSAL STANDARD (.sha256)"
+        case .blake3: return "256-BIT CRYPTO TURBO • MULTI-CORE EVEN ON 1 HUGE FILE (.blake3)"
+        case .xxh3:   return "NON-CRYPTO LUDICROUS MODE • MAX MEMORY/SSD SPEED FOR BACKUPS (.xxh3)"
+        }
+    }
+
+    var ext: String {
+        switch self {
+        case .sha256: return ".sha256"
+        case .blake3: return ".blake3"
+        case .xxh3:   return ".xxh3"
+        }
+    }
+}
+
 enum CheckMode: String, CaseIterable, Identifiable {
     case compare = "COMPARE STUFF 🔍"
-    case generate = "MAKE .SHA256 📄"
-    case verifyFile = "CHECK .SHA256 ✅"
+    case generate = "MAKE HASH FILE 📄"
+    case verifyFile = "CHECK HASH FILE ✅"
 
     var id: String { rawValue }
 }
@@ -154,8 +186,8 @@ final class CheckfileRunner: ObservableObject {
         errorMessage = ""
     }
 
-    func runCompare(source: String, target: String, includeJunk: Bool, fullHash: Bool, jobs: Int) {
-        var args: [String] = []
+    func runCompare(source: String, target: String, algo: HashAlgorithm, includeJunk: Bool, fullHash: Bool, jobs: Int) {
+        var args: [String] = ["-H", algo.rawValue]
         if includeJunk { args.append("-a") }
         if fullHash { args.append("-f") }
         if jobs > 0 {
@@ -168,8 +200,8 @@ final class CheckfileRunner: ObservableObject {
         execute(args: args, isGenerate: false)
     }
 
-    func runGenerate(target: String, includeJunk: Bool, jobs: Int) {
-        var args: [String] = ["-g"]
+    func runGenerate(target: String, algo: HashAlgorithm, includeJunk: Bool, jobs: Int) {
+        var args: [String] = ["-H", algo.rawValue, "-g"]
         if includeJunk { args.append("-a") }
         if jobs > 0 {
             args.append("-j")
@@ -410,7 +442,7 @@ final class CheckfileRunner: ObservableObject {
             if line.hasPrefix("Missing in copy (") || line.hasPrefix("Missing (") { section = .missing; continue }
             if line.hasPrefix("Extra in copy (") { section = .extra; continue }
 
-            let prefixes = ["Source:", "Copy:", "Expected:", "SHA-256:", "Folder:"]
+            let prefixes = ["Source:", "Copy:", "Expected:", "SHA-256:", "BLAKE3:", "XXH3-128:", "Folder:"]
             var matchedPrefix: String?
             for pre in prefixes where line.hasPrefix(pre) {
                 matchedPrefix = pre
@@ -544,7 +576,7 @@ private struct MascotCorner: View {
         case .idle:      return "DROP UR FILES HERE BESTIE 👇"
         case .running:   return "INSPECTING UR FILES SUPER HARD RN!! 🔍💨"
         case .match:     return "YOOO 100% IDENTICAL!! 💯🔥✨"
-        case .saved:     return "CHECK.SHA256 GENERATED FR FR 💾😎"
+        case .saved:     return "CHECKSUM FILE SAVED FR FR 💾😎"
         case .mismatch:  return "🚨 AYOOO THIS COPY IS CORRUPTED 🚨"
         case .error:     return "OOPSIE WOOPSIE WE DID A FUCKY WUCKY 💀"
         case .cancelled: return "CHILL OUT MAN U STOPPED ME ✋😤"
@@ -643,7 +675,7 @@ private struct CringeDropCard: View {
             HStack(spacing: 8) {
                 TextField(
                     allowRawHash
-                        ? "Drop file/folder OR paste path or 64-char SHA-256 hash..."
+                        ? "Drop file/folder OR paste path or hex hash..."
                         : "Drag & drop a file or folder here, or click BROWSE!!",
                     text: $pathText
                 )
@@ -748,6 +780,7 @@ private struct CringeRainbowBar: View {
 struct ContentView: View {
     @StateObject private var runner = CheckfileRunner()
     @State private var mode: CheckMode = .compare
+    @State private var algo: HashAlgorithm = .sha256
     @State private var sourcePath: String = ""
     @State private var copyPath: String = ""
     @State private var genPath: String = ""
@@ -768,7 +801,7 @@ struct ContentView: View {
 
                 VStack(spacing: 10) {
                     RainbowMarquee(
-                        text: "★ NO TERMINAL REQUIRED EDITION ★ SPECIALLY MADE FOR PEOPLE AFRAID OF THE CLI ★ GRAPHIC DESIGN IS MY PASSION ★ 100% NOT A VIRUS ★ TURBO SHA-256 BLAST PROCESSING™ ★",
+                        text: "★ NO TERMINAL REQUIRED EDITION ★ SHA-256 / BLAKE3 / XXH3-128 TURBO BLASTING ★ GRAPHIC DESIGN IS MY PASSION ★ 100% NOT A VIRUS ★ BUILT FOR CLI HATERS ★",
                         phase: phase
                     )
 
@@ -828,6 +861,40 @@ struct ContentView: View {
                         Spacer()
                     }
                     .padding(.horizontal, 16)
+
+                    // Algorithm Selector Strip
+                    if mode != .verifyFile {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 8) {
+                                Text("ALGO ⚡:")
+                                    .font(CringeFont.comic(12, bold: true))
+                                    .foregroundColor(.black)
+                                ForEach(HashAlgorithm.allCases) { a in
+                                    Button(a.buttonLabel) {
+                                        CringeSound.play("Pop", enabled: runner.soundEnabled)
+                                        algo = a
+                                        runner.reset()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(CringeFont.comic(12, bold: true))
+                                    .foregroundColor(algo == a ? .yellow : .black)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(algo == a ? Color.purple : Color.white)
+                                    .overlay(Rectangle().stroke(Color.black, lineWidth: algo == a ? 3.5 : 2))
+                                    .shadow(color: .black, radius: 0, x: algo == a ? 3 : 1, y: algo == a ? 3 : 1)
+                                }
+                                Spacer()
+                            }
+                            Text("👉 \(algo.hypeLine)")
+                                .font(CringeFont.mono(10))
+                                .foregroundColor(.black)
+                        }
+                        .padding(8)
+                        .background(Color(red: 1.0, green: 0.72, blue: 0.96))
+                        .overlay(Rectangle().stroke(Color.black, lineWidth: 3))
+                        .padding(.horizontal, 16)
+                    }
 
                     ScrollView {
                         VStack(spacing: 12) {
@@ -910,7 +977,7 @@ struct ContentView: View {
                             .foregroundColor(.white)
                             .shadow(color: .black, radius: 0, x: 1, y: 1)
                         Spacer()
-                        Text("ENGINE: v1.2.0 TURBO")
+                        Text("ENGINE: v1.3.0 TURBO")
                             .font(CringeFont.mono(11))
                             .foregroundColor(Color(red: 0, green: 1, blue: 0))
                             .padding(.horizontal, 6)
@@ -977,7 +1044,7 @@ struct ContentView: View {
                     Spacer()
                 }
                 CringeDropCard(
-                    title: "STEP 2: COPY TO VERIFY (OR RAW SHA-256) 👇",
+                    title: "STEP 2: COPY TO VERIFY (OR RAW \(algo.buttonLabel) HASH) 👇",
                     accent: Color(red: 0, green: 1, blue: 0),
                     allowRawHash: true,
                     pathText: $copyPath,
@@ -986,7 +1053,7 @@ struct ContentView: View {
             }
         case .generate:
             CringeDropCard(
-                title: "PICK A FILE OR FOLDER TO GENERATE .SHA256 FOR 👇",
+                title: "PICK A FILE OR FOLDER TO GENERATE \(algo.ext.uppercased()) FOR 👇",
                 accent: Color(red: 0, green: 1, blue: 1),
                 allowRawHash: false,
                 pathText: $genPath,
@@ -994,7 +1061,7 @@ struct ContentView: View {
             )
         case .verifyFile:
             CringeDropCard(
-                title: "PICK A .SHA256 CHECKSUM FILE TO VERIFY 👇",
+                title: "PICK A .SHA256 / .BLAKE3 / .XXH3 CHECKSUM FILE TO VERIFY 👇",
                 accent: Color(red: 0, green: 1, blue: 0),
                 allowRawHash: false,
                 pathText: $checkManifestPath,
@@ -1005,9 +1072,9 @@ struct ContentView: View {
 
     private var actionButtonTitle: String {
         switch mode {
-        case .compare:    return "🚀 SMASH THAT VERIFY BUTTON!! 🚀"
-        case .generate:   return "💾 GENERATE .SHA256 CHECKSUMS!! 💾"
-        case .verifyFile: return "✅ VERIFY FROM .SHA256 FILE!! ✅"
+        case .compare:    return "🚀 SMASH THAT VERIFY BUTTON!! (\(algo.buttonLabel)) 🚀"
+        case .generate:   return "💾 GENERATE \(algo.ext.uppercased()) CHECKSUMS!! 💾"
+        case .verifyFile: return "✅ VERIFY FROM CHECKSUM FILE!! ✅"
         }
     }
 
@@ -1020,11 +1087,11 @@ struct ContentView: View {
             guard !s.isEmpty && !c.isEmpty else {
                 runner.outcome = .error
                 runner.headline = "BRO U FORGOT TO PICK BOTH PATHS 💀"
-                runner.errorMessage = "Drop or select both a Source and a Copy (or paste a 64-char SHA-256 hash)."
+                runner.errorMessage = "Drop or select both a Source and a Copy (or paste a hex hash)."
                 CringeSound.play("Basso", enabled: runner.soundEnabled)
                 return
             }
-            runner.runCompare(source: s, target: c, includeJunk: includeJunk, fullHash: fullHash, jobs: jobs)
+            runner.runCompare(source: s, target: c, algo: algo, includeJunk: includeJunk, fullHash: fullHash, jobs: jobs)
         case .generate:
             let g = genPath.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !g.isEmpty else {
@@ -1034,13 +1101,13 @@ struct ContentView: View {
                 CringeSound.play("Basso", enabled: runner.soundEnabled)
                 return
             }
-            runner.runGenerate(target: g, includeJunk: includeJunk, jobs: jobs)
+            runner.runGenerate(target: g, algo: algo, includeJunk: includeJunk, jobs: jobs)
         case .verifyFile:
             let m = checkManifestPath.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !m.isEmpty else {
                 runner.outcome = .error
-                runner.headline = "DROP A .SHA256 FILE FIRST 💀"
-                runner.errorMessage = "Drop or browse a .sha256 file."
+                runner.headline = "DROP A CHECKSUM FILE FIRST 💀"
+                runner.errorMessage = "Drop or browse a .sha256, .blake3, or .xxh3 file."
                 CringeSound.play("Basso", enabled: runner.soundEnabled)
                 return
             }

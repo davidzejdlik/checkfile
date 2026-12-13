@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.3.0 — 2026-12-13
+
+### New Features
+- **Selectable Hashing Algorithms (`-H, --algo <sha256|blake3|xxh3>`)**:
+  - **`sha256` (default)**: Hardware-accelerated cryptographic SHA-256 (`SHA-NI` x2 on x86_64, `ARMv8` x2 on Apple Silicon, `CommonCrypto` / `BCrypt` / `OpenSSL` fallback), 64 hex chars, 100% backwards-compatible default.
+  - **`blake3`**: Official vendored `BLAKE3 1.8.9` (256-bit cryptographic, AVX-512 / AVX2 / SSE4.1 / SSE2 / NEON runtime dispatch) plus a pure-C **multi-core single-file Merkle subtree hasher** (`256 KiB` aligned subtrees across worker threads) — up to **3.5× faster** than SHA-256 on single large files on Apple Silicon and even faster on AVX2/AVX-512 CPUs.
+  - **`xxh3`**: Official vendored `xxHash v0.8.4` (`XXH3-128`, AVX-512 / AVX2 / SSE2 / NEON runtime dispatch, canonical 32-char big-endian hex matching `xxhsum -H2`) — non-cryptographic integrity verification up to **25.4 GB/s** on Apple M1 (**2.58× faster** than hardware SHA-256).
+- **Multi-algorithm Checksum Files (`-g` / `-c`) & Raw Hashes**:
+  - `-g` writes `<file>.sha256`, `<file>.blake3`, or `<file>.xxh3` (and `<folder>/checksums.<ext>`), compatible with `shasum -a 256 -c`, `b3sum -c`, and `xxhsum -c`.
+  - `-c` auto-detects the algorithm from `.sha256` / `.blake3` / `.xxh3` extension or 32-char hex length.
+  - Raw hash comparisons auto-detect 32-hex strings as `XXH3-128` when `-H` is omitted.
+- **macOS GUI (`CheckFile ULTRA PRO MAX v1.3.0`)**:
+  - Added algorithm picker (`SHA-256`, `BLAKE3`, `XXH3-128`) to [`gui/CheckFileGUI.swift`](gui/CheckFileGUI.swift) and bumped DMG build to `v1.3.0`.
+- **Self-updater (`--update`)**: Continues to enforce `SHA-256` verification of downloaded release binaries regardless of `-H`.
+
 ## v1.2.0 — 2026-12-12
 
 ### Performance & Engine Optimizations

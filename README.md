@@ -5,7 +5,7 @@
 <h1 align="center">checkfile</h1>
 
 <p align="center">
-  <strong>Ultra-fast, hardware-accelerated SHA-256 file &amp; folder verification CLI for macOS, Windows, and Linux.</strong>
+  <strong>Ultra-fast, hardware-accelerated SHA-256, multi-core BLAKE3, and SIMD XXH3-128 file &amp; folder verification CLI for macOS, Windows, and Linux.</strong>
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
 
 ---
 
-`checkfile` verifies files, folders, and `.sha256` checksum manifests at multi-gigabyte-per-second speeds using native OS hardware SHA-256 acceleration (`CommonCrypto` on macOS, Windows CNG `BCrypt` on Windows, `OpenSSL EVP` on Linux) with zero runtime dependencies on macOS and Windows.
+`checkfile` verifies files, folders, and checksum manifests (`.sha256`, `.blake3`, `.xxh3`) at multi-gigabyte-per-second speeds using hardware crypto acceleration (`ARMv8 SHA2`, `SHA-NI`, `AVX-512`, `AVX2`, `NEON`) with **zero external runtime dependencies** on macOS and Windows.
 
 ```text
 ██████████████░░░░░░░░░░  58% · 1.16 GB / 2.00 GB · 6.77 GB/s · 8/16 files · ETA 0.12s
@@ -31,11 +31,14 @@ Copy:   ba9654a37c60a79bb15c6938808d12e89b787a793c74264d01951ef64a3b9778  (/Volu
 
 ## Features
 
-- **Hardware-accelerated & multithreaded** — Uses `CC_SHA256` (macOS), reusable `BCrypt` CNG handles (Windows), and `EVP_sha256` (Linux) across all CPU cores with 1 MiB sequential read buffers (`F_RDAHEAD` / `FILE_FLAG_SEQUENTIAL_SCAN`).
-- **Files, folders & raw hashes** — Compare two files, a file against a destination folder, two folders recursively (including symlinks), or against a 64-char SHA-256 hex digest.
+- **Three Speed/Security Tiers (`-H, --algo`)**:
+  - `sha256` *(default)* — Cryptographic SHA-256 with dual-stream `ARMv8` (`M1+`) & `x86_64 SHA-NI` acceleration (`CommonCrypto` / `BCrypt` / `OpenSSL` fallback).
+  - `blake3` — Cryptographic `BLAKE3` with runtime `AVX-512` / `AVX2` / `SSE4.1` / `NEON` SIMD + **multi-core parallel hashing even on a single large file**.
+  - `xxh3` — Non-cryptographic `XXH3-128` for extreme SSD/backup verification throughput (saturated memory bandwidth).
+- **Files, folders & raw hashes** — Compare two files, a file against a destination folder, two folders recursively (including symlinks), or against a 64-char (`sha256`/`blake3`) or 32-char (`xxh3`) hex digest.
 - **Live progress bar & speed telemetry** — 20 FPS progress bar on `stderr` with percentage, bytes processed, live throughput (`MB/s` / `GB/s`), file counter, and ETA (automatically hidden when piped or with `-q`).
 - **Instant metadata short-circuiting** — Skips reading disk bytes when file sizes or folder entries already differ (`-f` forces full hashing anyway).
-- **Generate & check `.sha256` files** — Create standard `<file>.sha256` or `<folder>/checksums.sha256` files (`-g`) and verify them in parallel (`-c`). Fully compatible with `shasum -a 256 -c` and `sha256sum -c`.
+- **Generate & check checksum files** — Create `<file>.sha256` / `.blake3` / `.xxh3` or `<folder>/checksums.<ext>` files (`-g`) and verify them in parallel (`-c`, auto-detects algorithm). Compatible with `shasum`, `sha256sum`, `b3sum`, and `xxhsum -H2`.
 - **Smart OS metadata filtering** — Automatically ignores macOS/Windows junk files (`.DS_Store`, `._*` AppleDouble files on exFAT drives, `.Spotlight-V100`, `.Trashes`, `Thumbs.db`, `desktop.ini`, etc.) by default (`-a` to include everything).
 - **Full Unicode & long-path support** — Native UTF-16 Win32 APIs (`FindFirstFileExW`, `CreateFileW`, `\\?\` long paths) on Windows and cross-platform `/` manifest paths.
 
@@ -43,14 +46,14 @@ Copy:   ba9654a37c60a79bb15c6938808d12e89b787a793c74264d01951ef64a3b9778  (/Volu
 
 ## Performance
 
-### macOS (Apple Silicon M1, 8 cores)
+### macOS (Apple Silicon M1, 8 cores — v1.3.0 warm-cache median of 5 runs)
 
-| Workload | Standard `shasum` / shell | `checkfile` | Speedup |
+| Workload | `sha256` (default) | `blake3` (multi-core) | `xxh3` (XXH3-128) |
 | --- | ---: | ---: | ---: |
-| 2,000 small files + 50 symlinks (2 folders) | `0.98s` | **`0.03s`** | **~33× faster** |
-| 8 × 64 MB files across 2 folders (1 GB read) | `0.83s` | **`0.11s`** (~9.1 GB/s) | **~7.5× faster** |
-| Two 256 MB identical files | `0.44s` | **`0.13s`** | **~3.4× faster** |
-| Two 256 MB files differing by 1 byte | `0.34s` | **`<0.01s`** | **>100× faster** |
+| 16 × 64 MB folder compare (2 GB) | `218.1 ms` (**9.85 GB/s**) | `300.3 ms` (**7.15 GB/s**) | **`84.4 ms` (`25.44 GB/s`)** |
+| 2 × 256 MB file compare (512 MB) | `142.9 ms` (**3.76 GB/s**) | `79.2 ms` (**6.78 GB/s**) | **`42.4 ms` (`12.68 GB/s`)** |
+| 1 × 512 MB `-g` single file | `271.5 ms` (**1.98 GB/s**) | `78.4 ms` (**6.85 GB/s**) | **`75.5 ms` (`7.11 GB/s`)** |
+| 2,000 small files (4 KB × 2) | **`40.9 ms`** (syscall bound) | `41.6 ms` | `44.3 ms` |
 
 ### Windows 11 (AMD Ryzen 7 9800X3D, 8 cores / 16 threads, 31.2 GB RAM)
 
@@ -95,7 +98,7 @@ Prefer a point-and-click, drag-and-drop macOS app over the terminal? Build the u
 
 ```bash
 ./gui/build_dmg.sh
-# Outputs: gui/dist/CheckFile-ULTRA-PRO-MAX-v1.2.0.dmg
+# Outputs: gui/dist/CheckFile-ULTRA-PRO-MAX-v1.3.0.dmg
 ```
 
 ### Updating
@@ -180,33 +183,48 @@ checkfile ~/Projects/ShootDay1 /Volumes/SSD/ShootDay1
 
 On mismatch, `checkfile` reports an exact breakdown of **Mismatched**, **Missing in copy**, and **Extra in copy** items.
 
-### 4. Compare against a known SHA-256 hash
+### 4. Choose hashing algorithm (`-H, --algo`)
+
+```bash
+# Multi-core cryptographic BLAKE3 (great for huge single files & modern x86 CPUs)
+checkfile -H blake3 movie.mov /Volumes/Backup/movie.mov
+
+# Non-cryptographic XXH3-128 (fastest possible integrity check / backup compare)
+checkfile -H xxh3 ~/Projects/ShootDay1 /Volumes/SSD/ShootDay1
+```
+
+### 5. Compare against a known hash
 
 ```bash
 checkfile ubuntu.iso e240e4b801f7bb68c20d1356f60968ad32476429090ff02628e6a8a4b2584a30
+checkfile -H blake3 archive.tar <64-char-blake3-hex>
+checkfile movie.mov <32-char-xxh3-hex>   # 32-hex auto-detects XXH3-128
 ```
 
-### 5. Generate `.sha256` checksum files (`-g`)
+### 6. Generate checksum files (`-g`)
 
 ```bash
-# Single file -> creates movie.mov.sha256 beside the file
+# Single file -> creates movie.mov.sha256 (or .blake3 / .xxh3 with -H)
 checkfile -g movie.mov
+checkfile -H blake3 -g movie.mov
 
 # Multiple files -> creates <file>.sha256 beside each file
 checkfile -g *.mov
 
-# Folder -> creates ShootDay1/checksums.sha256 with relative paths
+# Folder -> creates ShootDay1/checksums.sha256 (or checksums.blake3 / checksums.xxh3)
 checkfile -g ~/Projects/ShootDay1
 ```
 
-### 6. Verify from a `.sha256` file (`-c`)
+### 7. Verify from a checksum file (`-c`)
 
 ```bash
+# Automatically detects algorithm from extension (.sha256, .blake3, .xxh3)
 checkfile -c movie.mov.sha256
-checkfile -c ~/Projects/ShootDay1/checksums.sha256
+checkfile -c ~/Projects/ShootDay1/checksums.blake3
+checkfile -c ~/Projects/ShootDay1/checksums.xxh3
 ```
 
-Generated files use the standard `<sha256>  <filename>` format, so they also work with `shasum -a 256 -c` (macOS) and `sha256sum -c` (Linux).
+Generated files use the standard `<hex>  <filename>` format, so they also work with `shasum -a 256 -c`, `sha256sum -c`, `b3sum -c`, and `xxhsum -c`.
 
 ---
 
@@ -214,8 +232,9 @@ Generated files use the standard `<sha256>  <filename>` format, so they also wor
 
 ```text
 Options:
-  -g, --generate          Generate <file>.sha256 (or <folder>/checksums.sha256)
-  -c, --check             Verify checksums from a .sha256 file
+  -H, --algo <name>       Hash algorithm: sha256 (default), blake3, or xxh3
+  -g, --generate          Generate <file>.<ext> (or <folder>/checksums.<ext>)
+  -c, --check             Verify checksums from a checksum file (auto-detects extension)
   -a, --all               Include OS metadata junk files (.DS_Store, ._*, Thumbs.db, etc.)
   -f, --full              Always hash every file even when sizes/entries differ
   -j, --jobs <N>          Number of parallel hashing threads (default: CPU count)
@@ -232,4 +251,4 @@ Exit codes:
 
 ## License
 
-[MIT](LICENSE) © 2026 davidzejdlik
+[MIT](LICENSE) © 2026 davidzejdlik — includes vendored [BLAKE3](third_party/blake3/LICENSE_CC0) and [xxHash](third_party/xxhash/LICENSE).

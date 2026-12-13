@@ -62,7 +62,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $out = "dist/${{ matrix.asset }}"
-          cl.exe /nologo /O2 /W4 /utf-8 src\checkfile.c /Fe:$out /link bcrypt.lib shell32.lib winhttp.lib
+          ./build.ps1 -Out $out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $hash = (Get-FileHash -Algorithm SHA256 $out).Hash.ToLower()
           "$hash  ${{ matrix.asset }}" | Set-Content -NoNewline "$out.sha256"

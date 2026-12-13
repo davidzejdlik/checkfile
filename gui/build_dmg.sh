@@ -3,7 +3,7 @@ set -euo pipefail
 
 GUI_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$GUI_DIR/.." && pwd)"
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 BUILD_DIR="$GUI_DIR/build"
 DIST_DIR="$GUI_DIR/dist"
@@ -87,7 +87,7 @@ echo "6/6 Creating compressed DMG..."
 cp -R "$APP_DIR" "$STAGE_DIR/$APP_NAME"
 ln -s /Applications "$STAGE_DIR/Applications"
 cat > "$STAGE_DIR/READ_ME_CLI_HATER.txt" <<'EOF'
-✨ Welcome to CheckFile ULTRA PRO MAX 3000™ (v1.2.0) ✨
+✨ Welcome to CheckFile ULTRA PRO MAX 3000™ (v1.3.0) ✨
 
 No terminal, no bash prompts, zero typing required!
 
@@ -97,7 +97,8 @@ HOW TO INSTALL:
    Right-click (or Control-click) "CheckFile ULTRA PRO MAX.app" -> click "Open" -> click "Open" again.
    (Or run: xattr -cr "/Applications/CheckFile ULTRA PRO MAX.app")
 
-Under the hood, it runs the universal ARMv8/x86_64 hardware-accelerated checkfile v1.2.0 C engine.
+Under the hood, it runs the universal ARMv8/x86_64 checkfile v1.3.0 C engine with
+SHA-256, multi-core BLAKE3, and ludicrous-speed XXH3-128!
 EOF
 
 hdiutil create \

@@ -69,7 +69,7 @@
 #endif
 
 #ifndef CHECKFILE_VERSION
-#  define CHECKFILE_VERSION "1.2.0"
+#  define CHECKFILE_VERSION "1.3.0"
 #endif
 #define CHECKFILE_REPO "davidzejdlik/checkfile"
 #define HASH_BIN_LEN 32
@@ -78,6 +78,14 @@
 #define MAX_THREADS 32
 #define MAX_CACHED_DIR_FDS 48
 #define BAR_WIDTH 24
+
+#include "../third_party/blake3/blake3.h"
+#include "blake3_par.h"
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#  include "../third_party/xxhash/xxh_x86dispatch.h"
+#else
+#  include "../third_party/xxhash/xxhash.h"
+#endif
 
 /* ---------------------------------------------------------------------------
  * Cross-platform types & primitives (Windows / macOS / Linux)
@@ -95,6 +103,9 @@ typedef volatile LONG   atomic_i32_t;
 static inline void a_u64_init(atomic_u64_t *v, uint64_t x) { *v = (LONG64)x; }
 static inline uint64_t a_u64_load(atomic_u64_t *v) { return (uint64_t)InterlockedCompareExchange64(v, 0, 0); }
 static inline void a_u64_add(atomic_u64_t *v, uint64_t d) { InterlockedAdd64(v, (LONG64)d); }
+static inline uint64_t a_u64_fetch_add(atomic_u64_t *v, uint64_t d) {
+    return (uint64_t)InterlockedExchangeAdd64(v, (LONG64)d);
+}
 static inline bool a_u64_cas(atomic_u64_t *v, uint64_t *expected, uint64_t desired) {
     LONG64 prev = InterlockedCompareExchange64(v, (LONG64)desired, (LONG64)*expected);
     if (prev == (LONG64)*expected) return true;
@@ -170,6 +181,9 @@ typedef atomic_int           atomic_i32_t;
 static inline void a_u64_init(atomic_u64_t *v, uint64_t x) { atomic_init(v, x); }
 static inline uint64_t a_u64_load(atomic_u64_t *v) { return atomic_load_explicit(v, memory_order_relaxed); }
 static inline void a_u64_add(atomic_u64_t *v, uint64_t d) { atomic_fetch_add_explicit(v, d, memory_order_relaxed); }
+static inline uint64_t a_u64_fetch_add(atomic_u64_t *v, uint64_t d) {
+    return (uint64_t)atomic_fetch_add_explicit(v, (uint_fast64_t)d, memory_order_relaxed);
+}
 static inline bool a_u64_cas(atomic_u64_t *v, uint64_t *expected, uint64_t desired) {
     uint_fast64_t exp = (uint_fast64_t)*expected;
     if (atomic_compare_exchange_weak_explicit(v, &exp, (uint_fast64_t)desired,
@@ -282,16 +296,17 @@ static void init_colors(void) {
 static void usage(FILE *out) {
     fprintf(out,
         "Usage:\n"
-        "  checkfile [options] <source> <copy>        Compare SHA-256 checksums of two files or two folders\n"
+        "  checkfile [options] <source> <copy>        Compare checksums of two files or two folders\n"
         "  checkfile [options] <source> <directory>   If <source> is a file, compare with <directory>/<filename>\n"
-        "  checkfile [options] <source> <sha256>      Compare a file or folder against a 64-char SHA-256 hash\n"
-        "  checkfile -g [options] <path> [path ...]   Generate .sha256 checksum file(s) in the target directory\n"
-        "  checkfile -c [options] <file.sha256>       Verify file(s) listed in a .sha256 checksum file\n"
+        "  checkfile [options] <source> <hash>        Compare a file or folder against a hex checksum string\n"
+        "  checkfile -g [options] <path> [path ...]   Generate checksum file(s) in the target directory\n"
+        "  checkfile -c [options] <checksum-file>     Verify file(s) listed in a .sha256/.blake3/.xxh3 file\n"
         "  checkfile --update                         Update checkfile to the latest GitHub release\n"
         "\n"
         "Options:\n"
-        "  -g, --generate          Generate <file>.sha256 (or <folder>/checksums.sha256)\n"
-        "  -c, --check             Verify checksums from a .sha256 file\n"
+        "  -H, --algo <name>       Hash algorithm: sha256 (default), blake3, or xxh3\n"
+        "  -g, --generate          Generate <file>.<ext> (or <folder>/checksums.<ext>)\n"
+        "  -c, --check             Verify checksums from a checksum file (auto-detects extension)\n"
         "  -a, --all               Include OS metadata junk files (.DS_Store, ._*, Thumbs.db, etc.)\n"
         "  -f, --full              Always hash every file even when sizes/entries differ\n"
         "  -j, --jobs <N>          Number of parallel hashing threads (default: CPU count)\n"
@@ -299,6 +314,11 @@ static void usage(FILE *out) {
         "  -U, --update            Update checkfile to the latest release from GitHub\n"
         "  -V, --version           Show version\n"
         "  -h, --help              Show this help message\n"
+        "\n"
+        "Algorithms:\n"
+        "  sha256   Cryptographic SHA-256 (64 hex chars, default; hardware SHA-NI / ARMv8)\n"
+        "  blake3   Cryptographic BLAKE3  (64 hex chars, multi-core SIMD even on 1 large file)\n"
+        "  xxh3     Non-crypto XXH3-128   (32 hex chars, extreme 20-50 GB/s SIMD integrity check)\n"
         "\n"
         "Exit codes:\n"
         "  0  Checksums match (or generated / updated successfully)\n"
@@ -927,20 +947,214 @@ static void sha256_oneshot(const void *data, size_t len, uint8_t out[HASH_BIN_LE
 }
 
 /* ---------------------------------------------------------------------------
+ * Multi-algorithm hashing abstraction (SHA-256 / BLAKE3 / XXH3-128)
+ * --------------------------------------------------------------------------- */
+typedef enum {
+    ALGO_SHA256 = 0,
+    ALGO_BLAKE3 = 1,
+    ALGO_XXH3   = 2
+} HashAlgo;
+
+static HashAlgo g_algo = ALGO_SHA256;
+static bool g_algo_explicit = false;
+
+static size_t algo_bin_len(HashAlgo a) {
+    return (a == ALGO_XXH3) ? 16 : 32;
+}
+
+static size_t algo_hex_len(HashAlgo a) {
+    return (a == ALGO_XXH3) ? 32 : 64;
+}
+
+static const char *algo_name(HashAlgo a) {
+    switch (a) {
+    case ALGO_BLAKE3: return "BLAKE3";
+    case ALGO_XXH3:   return "XXH3-128";
+    default:          return "SHA-256";
+    }
+}
+
+static const char *algo_ext(HashAlgo a) {
+    switch (a) {
+    case ALGO_BLAKE3: return ".blake3";
+    case ALGO_XXH3:   return ".xxh3";
+    default:          return ".sha256";
+    }
+}
+
+static const char *algo_manifest_name(HashAlgo a) {
+    switch (a) {
+    case ALGO_BLAKE3: return "checksums.blake3";
+    case ALGO_XXH3:   return "checksums.xxh3";
+    default:          return "checksums.sha256";
+    }
+}
+
+static char ascii_tolower(char c) {
+    if (c >= 'A' && c <= 'Z') return (char)(c - 'A' + 'a');
+    return c;
+}
+
+static int ascii_strcasecmp(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = ascii_tolower(*a);
+        char cb = ascii_tolower(*b);
+        if (ca != cb) return (unsigned char)ca - (unsigned char)cb;
+        a++;
+        b++;
+    }
+    return (unsigned char)ascii_tolower(*a) - (unsigned char)ascii_tolower(*b);
+}
+
+static bool has_suffix_ci(const char *s, const char *sfx) {
+    size_t slen = strlen(s);
+    size_t xlen = strlen(sfx);
+    if (slen < xlen) return false;
+    return ascii_strcasecmp(s + slen - xlen, sfx) == 0;
+}
+
+static bool parse_algo_name(const char *s, HashAlgo *out) {
+    if (!s || !s[0]) return false;
+    if (ascii_strcasecmp(s, "sha256") == 0 ||
+        ascii_strcasecmp(s, "sha-256") == 0 ||
+        ascii_strcasecmp(s, "sha2") == 0) {
+        *out = ALGO_SHA256;
+        return true;
+    }
+    if (ascii_strcasecmp(s, "blake3") == 0 ||
+        ascii_strcasecmp(s, "b3") == 0) {
+        *out = ALGO_BLAKE3;
+        return true;
+    }
+    if (ascii_strcasecmp(s, "xxh3") == 0 ||
+        ascii_strcasecmp(s, "xxh3-128") == 0 ||
+        ascii_strcasecmp(s, "xxh3_128") == 0 ||
+        ascii_strcasecmp(s, "xxh128") == 0) {
+        *out = ALGO_XXH3;
+        return true;
+    }
+    return false;
+}
+
+static bool detect_algo_from_manifest_ext(const char *path, HashAlgo *out) {
+    if (!path) return false;
+    if (has_suffix_ci(path, ".blake3") || has_suffix_ci(path, ".b3")) {
+        *out = ALGO_BLAKE3;
+        return true;
+    }
+    if (has_suffix_ci(path, ".xxh3") || has_suffix_ci(path, ".xxh128")) {
+        *out = ALGO_XXH3;
+        return true;
+    }
+    if (has_suffix_ci(path, ".sha256")) {
+        *out = ALGO_SHA256;
+        return true;
+    }
+    return false;
+}
+
+typedef struct {
+    HashAlgo algo;
+    Sha256Ctx sha256;
+    blake3_hasher blake3;
+    XXH3_state_t *xxh3; /* Heap-allocated via XXH3_createState() for 64-byte alignment */
+} HashCtx;
+
+static void hash_ctx_create(HashCtx *ctx, HashAlgo algo) {
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->algo = algo;
+    if (algo == ALGO_BLAKE3) {
+        blake3_hasher_init(&ctx->blake3);
+    } else if (algo == ALGO_XXH3) {
+        ctx->xxh3 = XXH3_createState();
+        if (!ctx->xxh3) {
+            fprintf(stderr, "%sError:%s Out of memory allocating XXH3 state\n", C_RED, C_RESET);
+            exit(2);
+        }
+        XXH3_128bits_reset(ctx->xxh3);
+    } else {
+        sha256_ctx_create(&ctx->sha256);
+    }
+}
+
+static void hash_ctx_destroy(HashCtx *ctx) {
+    if (ctx->algo == ALGO_XXH3) {
+        if (ctx->xxh3) {
+            XXH3_freeState(ctx->xxh3);
+            ctx->xxh3 = NULL;
+        }
+    } else if (ctx->algo == ALGO_SHA256) {
+        sha256_ctx_destroy(&ctx->sha256);
+    }
+}
+
+static void hash_ctx_reset(HashCtx *ctx) {
+    if (ctx->algo == ALGO_BLAKE3) {
+        blake3_hasher_reset(&ctx->blake3);
+    } else if (ctx->algo == ALGO_XXH3) {
+        XXH3_128bits_reset(ctx->xxh3);
+    } else {
+        sha256_ctx_reset(&ctx->sha256);
+    }
+}
+
+static void hash_ctx_update(HashCtx *ctx, const void *data, size_t len) {
+    if (len == 0) return;
+    if (ctx->algo == ALGO_BLAKE3) {
+        blake3_hasher_update(&ctx->blake3, data, len);
+    } else if (ctx->algo == ALGO_XXH3) {
+        XXH3_128bits_update(ctx->xxh3, data, len);
+    } else {
+        sha256_ctx_update(&ctx->sha256, data, len);
+    }
+}
+
+static void hash_ctx_final(HashCtx *ctx, uint8_t out[HASH_BIN_LEN]) {
+    if (ctx->algo == ALGO_BLAKE3) {
+        blake3_hasher_finalize(&ctx->blake3, out, BLAKE3_OUT_LEN);
+    } else if (ctx->algo == ALGO_XXH3) {
+        XXH128_hash_t h = XXH3_128bits_digest(ctx->xxh3);
+        XXH128_canonical_t canon;
+        XXH128_canonicalFromHash(&canon, h);
+        memcpy(out, canon.digest, 16);
+        memset(out + 16, 0, 16);
+    } else {
+        sha256_ctx_final(&ctx->sha256, out);
+    }
+}
+
+static void hash_oneshot(HashAlgo algo, const void *data, size_t len, uint8_t out[HASH_BIN_LEN]) {
+    if (algo == ALGO_BLAKE3) {
+        blake3_hasher h;
+        blake3_hasher_init(&h);
+        if (len > 0) blake3_hasher_update(&h, data, len);
+        blake3_hasher_finalize(&h, out, BLAKE3_OUT_LEN);
+    } else if (algo == ALGO_XXH3) {
+        XXH128_hash_t h = XXH3_128bits(data, len);
+        XXH128_canonical_t canon;
+        XXH128_canonicalFromHash(&canon, h);
+        memcpy(out, canon.digest, 16);
+        memset(out + 16, 0, 16);
+    } else {
+        sha256_oneshot(data, len, out);
+    }
+}
+
+/* ---------------------------------------------------------------------------
  * Formatting & path helpers
  * --------------------------------------------------------------------------- */
-static void bytes_to_hex(const uint8_t bin[HASH_BIN_LEN], char hex[HASH_HEX_LEN + 1]) {
+static void bytes_to_hex_algo(HashAlgo algo, const uint8_t bin[HASH_BIN_LEN], char hex[HASH_HEX_LEN + 1]) {
     static const char lut[] = "0123456789abcdef";
-    for (int i = 0; i < HASH_BIN_LEN; i++) {
+    size_t bin_len = algo_bin_len(algo);
+    for (size_t i = 0; i < bin_len; i++) {
         hex[i * 2]     = lut[(bin[i] >> 4) & 0x0f];
         hex[i * 2 + 1] = lut[bin[i] & 0x0f];
     }
-    hex[HASH_HEX_LEN] = '\0';
+    hex[bin_len * 2] = '\0';
 }
 
-static bool is_sha256_hex(const char *s) {
-    if (strlen(s) != HASH_HEX_LEN) return false;
-    for (int i = 0; i < HASH_HEX_LEN; i++) {
+static bool is_valid_hex_prefix(const char *s, size_t expected_len) {
+    for (size_t i = 0; i < expected_len; i++) {
         unsigned char c = (unsigned char)s[i];
         bool ok = (c >= '0' && c <= '9') ||
                   (c >= 'a' && c <= 'f') ||
@@ -950,17 +1164,21 @@ static bool is_sha256_hex(const char *s) {
     return true;
 }
 
-static void lowercase_hex(const char *src, char dst[HASH_HEX_LEN + 1]) {
-    for (int i = 0; i < HASH_HEX_LEN; i++) {
-        char c = src[i];
-        if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
-        dst[i] = c;
-    }
-    dst[HASH_HEX_LEN] = '\0';
+static bool is_valid_hex_len(const char *s, size_t expected_len) {
+    if (strlen(s) != expected_len) return false;
+    return is_valid_hex_prefix(s, expected_len);
 }
 
-static bool hex_to_bytes(const char *hex, uint8_t out[HASH_BIN_LEN]) {
-    for (int i = 0; i < HASH_BIN_LEN; i++) {
+static void lowercase_hex_len(const char *src, size_t hex_len, char dst[HASH_HEX_LEN + 1]) {
+    for (size_t i = 0; i < hex_len; i++) {
+        dst[i] = ascii_tolower(src[i]);
+    }
+    dst[hex_len] = '\0';
+}
+
+static bool hex_to_bytes_len(const char *hex, size_t bin_len, uint8_t out[HASH_BIN_LEN]) {
+    memset(out, 0, HASH_BIN_LEN);
+    for (size_t i = 0; i < bin_len; i++) {
         int hi = -1, lo = -1;
         char c1 = hex[i * 2], c2 = hex[i * 2 + 1];
         if (c1 >= '0' && c1 <= '9') hi = c1 - '0';
@@ -1771,7 +1989,7 @@ static size_t adaptive_buf_size(uint64_t max_file_size) {
 }
 
 static os_err_t hash_file_at_with_ctx(int dir_fd, const char *open_name, uint64_t size_hint,
-                                      uint8_t *buf, size_t buf_sz, Sha256Ctx *ctx,
+                                      uint8_t *buf, size_t buf_sz, HashCtx *ctx,
                                       Progress *prog, uint8_t out_hash[HASH_BIN_LEN]) {
 #if defined(_WIN32)
     (void)dir_fd;
@@ -1787,7 +2005,7 @@ static os_err_t hash_file_at_with_ctx(int dir_fd, const char *open_name, uint64_
         return GetLastError();
     }
     DWORD req_sz = (DWORD)(buf_sz > 0 ? buf_sz : READ_BUF_SIZE);
-    sha256_ctx_reset(ctx);
+    hash_ctx_reset(ctx);
     for (;;) {
         DWORD n = 0;
         if (!ReadFile(h, buf, req_sz, &n, NULL)) {
@@ -1796,13 +2014,13 @@ static os_err_t hash_file_at_with_ctx(int dir_fd, const char *open_name, uint64_
             return err;
         }
         if (n == 0) break;
-        sha256_ctx_update(ctx, buf, (size_t)n);
+        hash_ctx_update(ctx, buf, (size_t)n);
         if (prog) {
             a_u64_add(&prog->bytes_done, (uint64_t)n);
         }
     }
     CloseHandle(h);
-    sha256_ctx_final(ctx, out_hash);
+    hash_ctx_final(ctx, out_hash);
     if (prog) {
         a_sz_fetch_add(&prog->files_done, 1);
     }
@@ -1819,11 +2037,11 @@ static os_err_t hash_file_at_with_ctx(int dir_fd, const char *open_name, uint64_
 #else
     (void)size_hint;
 #endif
-    sha256_ctx_reset(ctx);
+    hash_ctx_reset(ctx);
     for (;;) {
         ssize_t n = read(fd, buf, buf_sz);
         if (n > 0) {
-            sha256_ctx_update(ctx, buf, (size_t)n);
+            hash_ctx_update(ctx, buf, (size_t)n);
             if (prog) {
                 a_u64_add(&prog->bytes_done, (uint64_t)n);
             }
@@ -1837,7 +2055,7 @@ static os_err_t hash_file_at_with_ctx(int dir_fd, const char *open_name, uint64_
         }
     }
     close(fd);
-    sha256_ctx_final(ctx, out_hash);
+    hash_ctx_final(ctx, out_hash);
     if (prog) {
         a_sz_fetch_add(&prog->files_done, 1);
     }
@@ -1846,8 +2064,290 @@ static os_err_t hash_file_at_with_ctx(int dir_fd, const char *open_name, uint64_
 }
 
 static os_err_t hash_file_with_ctx(const char *path, uint64_t size_hint, uint8_t *buf,
-                                   Sha256Ctx *ctx, Progress *prog, uint8_t out_hash[HASH_BIN_LEN]) {
+                                   HashCtx *ctx, Progress *prog, uint8_t out_hash[HASH_BIN_LEN]) {
     return hash_file_at_with_ctx(-1, path, size_hint, buf, READ_BUF_SIZE, ctx, prog, out_hash);
+}
+
+/* ---------------------------------------------------------------------------
+ * Pure-C multi-core BLAKE3 single-file parallel hasher
+ * Splits a large file into aligned 256 KiB subtrees across threads, computes
+ * each subtree chaining value with SIMD, and merges up the BLAKE3 Merkle tree.
+ * --------------------------------------------------------------------------- */
+#define B3_PAR_SUBTREE_LEN     (256U * 1024U)
+#define B3_PAR_SUBTREE_CHUNKS  256ULL
+#define B3_PAR_WINDOW_SUBTREES 131072ULL
+
+typedef struct {
+#if defined(_WIN32)
+    const wchar_t *wpath;
+#else
+    int fd;
+#endif
+    uint64_t base_subtree;
+    size_t win_cnt;
+    uint8_t *cvs;
+    Progress *prog;
+    atomic_u64_t next_idx;
+    atomic_i32_t err_code;
+} B3ParPool;
+
+static os_err_t read_exact_at(
+#if defined(_WIN32)
+    HANDLE h,
+#else
+    int fd,
+#endif
+    uint8_t *buf, size_t len, uint64_t offset) {
+    size_t done = 0;
+#if defined(_WIN32)
+    LARGE_INTEGER li;
+    li.QuadPart = (LONGLONG)offset;
+    if (!SetFilePointerEx(h, li, NULL, FILE_BEGIN)) {
+        return GetLastError();
+    }
+    while (done < len) {
+        DWORD want = (DWORD)(len - done);
+        DWORD got = 0;
+        if (!ReadFile(h, buf + done, want, &got, NULL)) {
+            return GetLastError();
+        }
+        if (got == 0) return ERROR_HANDLE_EOF;
+        done += (size_t)got;
+    }
+    return OS_ERR_OK;
+#else
+    while (done < len) {
+        ssize_t n = pread(fd, buf + done, len - done, (off_t)(offset + done));
+        if (n > 0) {
+            done += (size_t)n;
+        } else if (n == 0) {
+            return EIO;
+        } else if (errno != EINTR) {
+            return errno;
+        }
+    }
+    return OS_ERR_OK;
+#endif
+}
+
+static void run_b3_par_worker(B3ParPool *p) {
+    uint8_t *buf = xmalloc(B3_PAR_SUBTREE_LEN);
+#if defined(_WIN32)
+    HANDLE h = CreateFileW(
+        p->wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        int exp = 0;
+        (void)a_i32_cas(&p->err_code, &exp, (int)GetLastError());
+        free(buf);
+        return;
+    }
+#endif
+    for (;;) {
+        if (a_i32_load(&p->err_code) != 0) break;
+        uint64_t wi = a_u64_fetch_add(&p->next_idx, 1);
+        if (wi >= (uint64_t)p->win_cnt) break;
+
+        uint64_t gidx = p->base_subtree + wi;
+        uint64_t off = gidx * (uint64_t)B3_PAR_SUBTREE_LEN;
+        os_err_t rc = read_exact_at(
+#if defined(_WIN32)
+            h,
+#else
+            p->fd,
+#endif
+            buf, B3_PAR_SUBTREE_LEN, off);
+        if (rc != OS_ERR_OK) {
+            int exp = 0;
+            (void)a_i32_cas(&p->err_code, &exp, (int)rc);
+            break;
+        }
+        checkfile_blake3_subtree_cv(
+            buf, B3_PAR_SUBTREE_LEN, gidx * B3_PAR_SUBTREE_CHUNKS,
+            p->cvs + wi * BLAKE3_OUT_LEN);
+        if (p->prog) {
+            a_u64_add(&p->prog->bytes_done, (uint64_t)B3_PAR_SUBTREE_LEN);
+        }
+    }
+#if defined(_WIN32)
+    CloseHandle(h);
+#endif
+    free(buf);
+}
+
+#if defined(_WIN32)
+static unsigned __stdcall b3_par_thread_fn(void *arg) {
+    run_b3_par_worker((B3ParPool *)arg);
+    return 0;
+}
+#else
+static void *b3_par_thread_fn(void *arg) {
+    boost_qos_self();
+    run_b3_par_worker((B3ParPool *)arg);
+    return NULL;
+}
+#endif
+
+static os_err_t hash_file_blake3_parallel(int dir_fd, const char *open_name, const char *full_path,
+                                          int num_jobs, Progress *prog,
+                                          uint8_t out_hash[HASH_BIN_LEN]) {
+    uint64_t actual_size = 0;
+#if defined(_WIN32)
+    (void)dir_fd;
+    const char *path_for_win = full_path ? full_path : open_name;
+    wchar_t *wpath = win_open_path(path_for_win);
+    HANDLE h0 = CreateFileW(
+        wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (h0 == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        free(wpath);
+        return err;
+    }
+    LARGE_INTEGER li;
+    if (!GetFileSizeEx(h0, &li)) {
+        DWORD err = GetLastError();
+        CloseHandle(h0);
+        free(wpath);
+        return err;
+    }
+    actual_size = (uint64_t)li.QuadPart;
+#else
+    (void)full_path;
+    int fd = (dir_fd >= 0) ? openat(dir_fd, open_name, O_RDONLY) : open(open_name, O_RDONLY);
+    if (fd < 0) return errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int err = errno;
+        close(fd);
+        return err;
+    }
+    actual_size = (uint64_t)st.st_size;
+#endif
+
+    if (actual_size < (1024ULL * 1024ULL) || num_jobs <= 1) {
+#if defined(_WIN32)
+        CloseHandle(h0);
+        free(wpath);
+#else
+        close(fd);
+#endif
+        size_t bsz = adaptive_buf_size(actual_size);
+        uint8_t *buf = xmalloc(bsz);
+        HashCtx ctx;
+        hash_ctx_create(&ctx, ALGO_BLAKE3);
+        os_err_t rc = hash_file_at_with_ctx(dir_fd, open_name, actual_size, buf, bsz, &ctx, prog, out_hash);
+        hash_ctx_destroy(&ctx);
+        free(buf);
+        return rc;
+    }
+
+    uint64_t total_full = (actual_size - 1ULL) / (uint64_t)B3_PAR_SUBTREE_LEN;
+    uint64_t tail_len = actual_size - total_full * (uint64_t)B3_PAR_SUBTREE_LEN;
+
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+
+    for (uint64_t base = 0; base < total_full; ) {
+        uint64_t rem = total_full - base;
+        size_t win_cnt = (size_t)(rem > B3_PAR_WINDOW_SUBTREES ? B3_PAR_WINDOW_SUBTREES : rem);
+        uint8_t *cvs = xmalloc(win_cnt * BLAKE3_OUT_LEN);
+
+        int nthreads = num_jobs;
+        if (nthreads > MAX_THREADS) nthreads = MAX_THREADS;
+        if ((uint64_t)nthreads > win_cnt) nthreads = (int)win_cnt;
+        if (nthreads < 1) nthreads = 1;
+
+        B3ParPool pool;
+        memset(&pool, 0, sizeof(pool));
+#if defined(_WIN32)
+        pool.wpath = wpath;
+#else
+        pool.fd = fd;
+#endif
+        pool.base_subtree = base;
+        pool.win_cnt = win_cnt;
+        pool.cvs = cvs;
+        pool.prog = prog;
+        a_u64_init(&pool.next_idx, 0);
+        a_i32_init(&pool.err_code, 0);
+
+        if (nthreads == 1) {
+            run_b3_par_worker(&pool);
+        } else {
+            os_thread_t threads[MAX_THREADS];
+            int started = 0;
+            for (int t = 0; t < nthreads; t++) {
+#if defined(_WIN32)
+                uintptr_t th = _beginthreadex(NULL, 0, b3_par_thread_fn, &pool, 0, NULL);
+                if (th != 0) threads[started++] = (HANDLE)th;
+#else
+                if (pthread_create(&threads[started], NULL, b3_par_thread_fn, &pool) == 0) started++;
+#endif
+            }
+            if (started == 0) {
+                run_b3_par_worker(&pool);
+            } else {
+                for (int t = 0; t < started; t++) {
+#if defined(_WIN32)
+                    WaitForSingleObject(threads[t], INFINITE);
+                    CloseHandle(threads[t]);
+#else
+                    pthread_join(threads[t], NULL);
+#endif
+                }
+            }
+        }
+
+        int rc = a_i32_load(&pool.err_code);
+        if (rc != 0) {
+            free(cvs);
+#if defined(_WIN32)
+            CloseHandle(h0);
+            free(wpath);
+#else
+            close(fd);
+#endif
+            return (os_err_t)rc;
+        }
+
+        for (size_t k = 0; k < win_cnt; k++) {
+            checkfile_blake3_push_subtree_cv(
+                &hasher, cvs + k * BLAKE3_OUT_LEN,
+                (base + (uint64_t)k) * B3_PAR_SUBTREE_CHUNKS, B3_PAR_SUBTREE_CHUNKS);
+        }
+        free(cvs);
+        base += (uint64_t)win_cnt;
+    }
+
+    uint8_t *tail_buf = xmalloc((size_t)tail_len);
+    os_err_t tail_rc = read_exact_at(
+#if defined(_WIN32)
+        h0,
+#else
+        fd,
+#endif
+        tail_buf, (size_t)tail_len, total_full * (uint64_t)B3_PAR_SUBTREE_LEN);
+#if defined(_WIN32)
+    CloseHandle(h0);
+    free(wpath);
+#else
+    close(fd);
+#endif
+    if (tail_rc != OS_ERR_OK) {
+        free(tail_buf);
+        return tail_rc;
+    }
+
+    blake3_hasher_update(&hasher, tail_buf, (size_t)tail_len);
+    free(tail_buf);
+    blake3_hasher_finalize(&hasher, out_hash, BLAKE3_OUT_LEN);
+
+    if (prog) {
+        a_u64_add(&prog->bytes_done, tail_len);
+        a_sz_fetch_add(&prog->files_done, 1);
+    }
+    return OS_ERR_OK;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1856,18 +2356,24 @@ static os_err_t hash_file_with_ctx(const char *path, uint64_t size_hint, uint8_t
 typedef struct {
     const char *path;
     uint64_t size;
+    HashAlgo algo;
+    int jobs;
     Progress *prog;
     uint8_t hash[HASH_BIN_LEN];
     os_err_t err;
 } SingleHashJob;
 
 static void run_single_hash_job(SingleHashJob *job) {
+    if (job->algo == ALGO_BLAKE3 && job->jobs > 1 && job->size >= (1024ULL * 1024ULL)) {
+        job->err = hash_file_blake3_parallel(-1, job->path, job->path, job->jobs, job->prog, job->hash);
+        return;
+    }
     size_t bsz = adaptive_buf_size(job->size);
     uint8_t *buf = xmalloc(bsz);
-    Sha256Ctx ctx;
-    sha256_ctx_create(&ctx);
+    HashCtx ctx;
+    hash_ctx_create(&ctx, job->algo);
     job->err = hash_file_at_with_ctx(-1, job->path, job->size, buf, bsz, &ctx, job->prog, job->hash);
-    sha256_ctx_destroy(&ctx);
+    hash_ctx_destroy(&ctx);
     free(buf);
 }
 
@@ -2070,7 +2576,7 @@ static void push_link_entry(EntryList *list, char *rel, char *full, size_t tlen,
     e.dev = dev;
     e.ino = ino;
     e.dir_fd = -1;
-    sha256_oneshot(target, tlen, e.hash);
+    hash_oneshot(g_algo, target, tlen, e.hash);
     e.hashed = true;
     entry_list_push(list, e);
 }
@@ -2089,7 +2595,8 @@ static void scan_dir_posix_readdir(EntryList *list, DIR *dir, int dfd,
         if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
             continue;
         }
-        if (list->skip_root_checksums && rel_prefix[0] == '\0' && strcmp(name, "checksums.sha256") == 0) {
+        if (list->skip_root_checksums && rel_prefix[0] == '\0' &&
+            strcmp(name, algo_manifest_name(g_algo)) == 0) {
             continue;
         }
         if (list->ignore_junk && is_os_junk_name(name)) {
@@ -2174,7 +2681,8 @@ static void scan_dir_recursive(EntryList *list, const char *full_dir, const char
             free(name);
             continue;
         }
-        if (list->skip_root_checksums && rel_prefix[0] == '\0' && strcmp(name, "checksums.sha256") == 0) {
+        if (list->skip_root_checksums && rel_prefix[0] == '\0' &&
+            strcmp(name, algo_manifest_name(g_algo)) == 0) {
             free(name);
             continue;
         }
@@ -2205,7 +2713,7 @@ static void scan_dir_recursive(EntryList *list, const char *full_dir, const char
                 e.relpath = rel;
                 e.fullpath = full;
                 e.size = tlen;
-                sha256_oneshot(target, tlen, e.hash);
+                hash_oneshot(g_algo, target, tlen, e.hash);
                 e.hashed = true;
                 free(target);
                 entry_list_push(list, e);
@@ -2336,7 +2844,8 @@ static void scan_dir_recursive(EntryList *list, const char *full_dir, const char
             if (name[0] == '\0' || (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))) {
                 continue;
             }
-            if (list->skip_root_checksums && rel_prefix[0] == '\0' && strcmp(name, "checksums.sha256") == 0) {
+            if (list->skip_root_checksums && rel_prefix[0] == '\0' &&
+                strcmp(name, algo_manifest_name(g_algo)) == 0) {
                 continue;
             }
             if (list->ignore_junk && is_os_junk_name(name)) {
@@ -2882,7 +3391,7 @@ static void record_pool_error(HashPool *pool, os_err_t rc, const char *err_p) {
 static void finish_task_entry(HashTask *task) {
     task->entry->hashed = true;
     if (task->copy_to) {
-        memcpy(task->copy_to->hash, task->entry->hash, HASH_BIN_LEN);
+        memcpy(task->copy_to->hash, task->entry->hash, algo_bin_len(g_algo));
         task->copy_to->hashed = true;
     }
 }
@@ -2892,13 +3401,13 @@ static void run_worker_loop(WorkerArg *wa) {
     size_t bsz = pool->buf_size;
     uint8_t *buf = xmalloc(bsz);
 #ifdef CHECKFILE_HAVE_HW_PAIR
-    bool allow_pair = (bsz >= 65536) && has_hw_pair_support();
+    bool allow_pair = (g_algo == ALGO_SHA256) && (bsz >= 65536) && has_hw_pair_support();
     uint8_t *buf2 = allow_pair ? xmalloc(bsz) : NULL;
 #else
     bool allow_pair = false;
 #endif
-    Sha256Ctx ctx;
-    sha256_ctx_create(&ctx);
+    HashCtx ctx;
+    hash_ctx_create(&ctx, g_algo);
 
     for (;;) {
         if (a_i32_load(&pool->err_code) != 0) {
@@ -2941,7 +3450,7 @@ static void run_worker_loop(WorkerArg *wa) {
         finish_task_entry(&pool->tasks[idx1]);
     }
 
-    sha256_ctx_destroy(&ctx);
+    hash_ctx_destroy(&ctx);
 #ifdef CHECKFILE_HAVE_HW_PAIR
     free(buf2);
 #endif
@@ -2964,6 +3473,25 @@ static void *worker_thread_fn(void *arg) {
 static os_err_t run_hash_pool(HashTask *tasks, size_t count, int num_jobs,
                               Progress *prog, char **out_err_path) {
     if (count == 0) return OS_ERR_OK;
+
+    if (g_algo == ALGO_BLAKE3 && count == 1 && num_jobs > 1 &&
+        tasks[0].entry->size >= (1024ULL * 1024ULL)) {
+        Entry *e = tasks[0].entry;
+#if !defined(_WIN32)
+        int dfd = e->dir_fd;
+        const char *open_name = (dfd >= 0 && e->basename) ? e->basename : e->fullpath;
+#else
+        int dfd = -1;
+        const char *open_name = e->fullpath;
+#endif
+        os_err_t b3rc = hash_file_blake3_parallel(dfd, open_name, e->fullpath, num_jobs, prog, e->hash);
+        if (b3rc != OS_ERR_OK) {
+            *out_err_path = xstrdup(e->fullpath);
+            return b3rc;
+        }
+        finish_task_entry(&tasks[0]);
+        return OS_ERR_OK;
+    }
 
     if (count > 1) {
         qsort(tasks, count, sizeof(HashTask), cmp_task_size_desc);
@@ -3029,23 +3557,24 @@ static os_err_t run_hash_pool(HashTask *tasks, size_t count, int num_jobs,
     return (os_err_t)rc;
 }
 
-/* Compute exact same manifest digest format: "<type>\t<64-hex>\t<relpath>\n" */
+/* Compute manifest digest format: "<type>\t<hex>\t<relpath>\n" */
 static void compute_manifest_hash(const EntryList *list, uint8_t out_hash[HASH_BIN_LEN]) {
-    Sha256Ctx ctx;
-    sha256_ctx_create(&ctx);
+    HashCtx ctx;
+    hash_ctx_create(&ctx, g_algo);
+    size_t hlen = algo_hex_len(g_algo);
     char prefix[HASH_HEX_LEN + 4];
     for (size_t i = 0; i < list->count; i++) {
         const Entry *e = &list->items[i];
         prefix[0] = e->type;
         prefix[1] = '\t';
-        bytes_to_hex(e->hash, prefix + 2);
-        prefix[2 + HASH_HEX_LEN] = '\t';
-        sha256_ctx_update(&ctx, prefix, (size_t)(3 + HASH_HEX_LEN));
-        sha256_ctx_update(&ctx, e->relpath, strlen(e->relpath));
-        sha256_ctx_update(&ctx, "\n", 1);
+        bytes_to_hex_algo(g_algo, e->hash, prefix + 2);
+        prefix[2 + hlen] = '\t';
+        hash_ctx_update(&ctx, prefix, 3 + hlen);
+        hash_ctx_update(&ctx, e->relpath, strlen(e->relpath));
+        hash_ctx_update(&ctx, "\n", 1);
     }
-    sha256_ctx_final(&ctx, out_hash);
-    sha256_ctx_destroy(&ctx);
+    hash_ctx_final(&ctx, out_hash);
+    hash_ctx_destroy(&ctx);
 }
 
 static const char *item_word(size_t n) {
@@ -3090,15 +3619,21 @@ static int run_folder_mode(const char *source_path, const char *target_path,
 
     bool hash_mode = false;
     if (!query_path_stat(target_path, &dst_st)) {
-        if (is_not_found_err(dst_st.err) && is_sha256_hex(target_path)) {
-            hash_mode = true;
-        } else {
+        if (is_not_found_err(dst_st.err)) {
+            if (!g_algo_explicit && is_valid_hex_len(target_path, 32)) {
+                g_algo = ALGO_XXH3;
+                hash_mode = true;
+            } else if (is_valid_hex_len(target_path, algo_hex_len(g_algo))) {
+                hash_mode = true;
+            }
+        }
+        if (!hash_mode) {
             fprintf(stderr, "%sError:%s Copy folder not found: %s\n", C_RED, C_RESET, target_path);
             return 2;
         }
     } else if (!dst_st.is_dir) {
-        fprintf(stderr, "%sError:%s Source is a folder, so copy must also be a folder (or a SHA-256 hash): %s\n",
-                C_RED, C_RESET, target_path);
+        fprintf(stderr, "%sError:%s Source is a folder, so copy must also be a folder (or a %s hash): %s\n",
+                C_RED, C_RESET, algo_name(g_algo), target_path);
         return 2;
     }
 
@@ -3154,7 +3689,7 @@ static int run_folder_mode(const char *source_path, const char *target_path,
         return 2;
     }
 
-    /* Folder vs expected SHA-256 hash */
+    /* Folder vs expected hash */
     if (hash_mode) {
         HashTask *tasks = xmalloc(src_list.count * sizeof(HashTask));
         size_t tcount = 0;
@@ -3183,8 +3718,8 @@ static int run_folder_mode(const char *source_path, const char *target_path,
         uint8_t src_bin[HASH_BIN_LEN];
         char src_hex[HASH_HEX_LEN + 1], exp_hex[HASH_HEX_LEN + 1], stats[96];
         compute_manifest_hash(&src_list, src_bin);
-        bytes_to_hex(src_bin, src_hex);
-        lowercase_hex(target_path, exp_hex);
+        bytes_to_hex_algo(g_algo, src_bin, src_hex);
+        lowercase_hex_len(target_path, algo_hex_len(g_algo), exp_hex);
         format_stats(a_u64_load(&prog.bytes_done), prog.elapsed, stats, sizeof(stats));
 
         printf("%sSource:%s   %s  %s(%s, %zu %s)%s\n",
@@ -3193,12 +3728,12 @@ static int run_folder_mode(const char *source_path, const char *target_path,
 
         int exit_code;
         if (strcmp(src_hex, exp_hex) == 0) {
-            printf("%s%s✓ MATCH%s — Folder SHA-256 checksum matches. %s(%s)%s\n",
-                   C_GREEN, C_BOLD, C_RESET, C_DIM, stats, C_RESET);
+            printf("%s%s✓ MATCH%s — Folder %s checksum matches. %s(%s)%s\n",
+                   C_GREEN, C_BOLD, C_RESET, algo_name(g_algo), C_DIM, stats, C_RESET);
             exit_code = 0;
         } else {
-            printf("%s%s✗ MISMATCH%s — Folder SHA-256 checksum differs! %s(%s)%s\n",
-                   C_RED, C_BOLD, C_RESET, C_DIM, stats, C_RESET);
+            printf("%s%s✗ MISMATCH%s — Folder %s checksum differs! %s(%s)%s\n",
+                   C_RED, C_BOLD, C_RESET, algo_name(g_algo), C_DIM, stats, C_RESET);
             exit_code = 1;
         }
         if (src_list.ignored_count > 0) {
@@ -3282,7 +3817,7 @@ static int run_folder_mode(const char *source_path, const char *target_path,
                     skipped_any_hash = true;
                 }
             } else if (se->type == 'L') {
-                if (memcmp(se->hash, de->hash, HASH_BIN_LEN) != 0) {
+                if (memcmp(se->hash, de->hash, algo_bin_len(g_algo)) != 0) {
                     mismatches[mism_count++] = (MismatchItem){ .kind = DIFF_SYMLINK, .src = se, .dst = de };
                 }
             } else {
@@ -3333,7 +3868,7 @@ static int run_folder_mode(const char *source_path, const char *target_path,
     }
 
     for (size_t p = 0; p < pair_count; p++) {
-        if (memcmp(pairs[p].s->hash, pairs[p].d->hash, HASH_BIN_LEN) != 0) {
+        if (memcmp(pairs[p].s->hash, pairs[p].d->hash, algo_bin_len(g_algo)) != 0) {
             mismatches[mism_count++] = (MismatchItem){ .kind = DIFF_HASH, .src = pairs[p].s, .dst = pairs[p].d };
         }
     }
@@ -3346,8 +3881,8 @@ static int run_folder_mode(const char *source_path, const char *target_path,
         char src_hex[HASH_HEX_LEN + 1], dst_hex[HASH_HEX_LEN + 1];
         compute_manifest_hash(&src_list, src_bin);
         compute_manifest_hash(&dst_list, dst_bin);
-        bytes_to_hex(src_bin, src_hex);
-        bytes_to_hex(dst_bin, dst_hex);
+        bytes_to_hex_algo(g_algo, src_bin, src_hex);
+        bytes_to_hex_algo(g_algo, dst_bin, dst_hex);
         printf("%sSource:%s %s  %s(%s, %zu %s)%s\n",
                C_BOLD, C_RESET, src_hex, C_DIM, source_path, src_list.count, item_word(src_list.count), C_RESET);
         printf("%sCopy:%s   %s  %s(%s, %zu %s)%s\n",
@@ -3394,8 +3929,8 @@ static int run_folder_mode(const char *source_path, const char *target_path,
                            C_RED, C_RESET, m->src->relpath, C_DIM, s1, s2, C_RESET);
                 } else {
                     char h1[HASH_HEX_LEN + 1], h2[HASH_HEX_LEN + 1];
-                    bytes_to_hex(m->src->hash, h1);
-                    bytes_to_hex(m->dst->hash, h2);
+                    bytes_to_hex_algo(g_algo, m->src->hash, h1);
+                    bytes_to_hex_algo(g_algo, m->dst->hash, h2);
                     printf("  %s✗%s %s\n", C_RED, C_RESET, m->src->relpath);
                     printf("    %ssource:%s %s\n", C_DIM, C_RESET, h1);
                     printf("    %scopy:%s   %s\n", C_DIM, C_RESET, h2);
@@ -3449,7 +3984,7 @@ static int run_folder_mode(const char *source_path, const char *target_path,
  * Single-file comparison mode
  * --------------------------------------------------------------------------- */
 static int run_file_mode(const char *source_path, const char *target_path,
-                         bool full_hash, bool quiet) {
+                         bool full_hash, bool quiet, int num_jobs) {
     PathStat src_st;
     char errbuf[256];
     if (!query_path_stat(source_path, &src_st)) {
@@ -3481,8 +4016,16 @@ static int run_file_mode(const char *source_path, const char *target_path,
             free(copy_path_alloc);
             return 2;
         }
-    } else if (is_not_found_err(dst_st.err) && is_sha256_hex(target_path)) {
-        hash_mode = true;
+    } else if (is_not_found_err(dst_st.err)) {
+        if (!g_algo_explicit && is_valid_hex_len(target_path, 32)) {
+            g_algo = ALGO_XXH3;
+            hash_mode = true;
+        } else if (is_valid_hex_len(target_path, algo_hex_len(g_algo))) {
+            hash_mode = true;
+        } else {
+            fprintf(stderr, "%sError:%s Copy not found: %s\n", C_RED, C_RESET, target_path);
+            return 2;
+        }
     } else {
         fprintf(stderr, "%sError:%s Copy not found: %s\n", C_RED, C_RESET, target_path);
         return 2;
@@ -3491,14 +4034,19 @@ static int run_file_mode(const char *source_path, const char *target_path,
     if (hash_mode) {
         Progress prog;
         progress_start(&prog, src_st.size, 1, false, quiet);
-        size_t bsz = adaptive_buf_size(src_st.size);
-        uint8_t *buf = xmalloc(bsz);
-        Sha256Ctx ctx;
-        sha256_ctx_create(&ctx);
         uint8_t src_bin[HASH_BIN_LEN];
-        os_err_t err = hash_file_at_with_ctx(-1, source_path, src_st.size, buf, bsz, &ctx, &prog, src_bin);
-        sha256_ctx_destroy(&ctx);
-        free(buf);
+        os_err_t err;
+        if (g_algo == ALGO_BLAKE3 && num_jobs > 1 && src_st.size >= (1024ULL * 1024ULL)) {
+            err = hash_file_blake3_parallel(-1, source_path, source_path, num_jobs, &prog, src_bin);
+        } else {
+            size_t bsz = adaptive_buf_size(src_st.size);
+            uint8_t *buf = xmalloc(bsz);
+            HashCtx ctx;
+            hash_ctx_create(&ctx, g_algo);
+            err = hash_file_at_with_ctx(-1, source_path, src_st.size, buf, bsz, &ctx, &prog, src_bin);
+            hash_ctx_destroy(&ctx);
+            free(buf);
+        }
         progress_stop(&prog);
 
         if (err != OS_ERR_OK) {
@@ -3507,19 +4055,19 @@ static int run_file_mode(const char *source_path, const char *target_path,
             return 2;
         }
         char src_hex[HASH_HEX_LEN + 1], exp_hex[HASH_HEX_LEN + 1], stats[96];
-        bytes_to_hex(src_bin, src_hex);
-        lowercase_hex(target_path, exp_hex);
+        bytes_to_hex_algo(g_algo, src_bin, src_hex);
+        lowercase_hex_len(target_path, algo_hex_len(g_algo), exp_hex);
         format_stats(a_u64_load(&prog.bytes_done), prog.elapsed, stats, sizeof(stats));
 
         printf("%sSource:%s   %s  %s(%s)%s\n", C_BOLD, C_RESET, src_hex, C_DIM, source_path, C_RESET);
         printf("%sExpected:%s %s\n", C_BOLD, C_RESET, exp_hex);
         if (strcmp(src_hex, exp_hex) == 0) {
-            printf("%s%s✓ MATCH%s — SHA-256 checksums are identical. %s(%s)%s\n",
-                   C_GREEN, C_BOLD, C_RESET, C_DIM, stats, C_RESET);
+            printf("%s%s✓ MATCH%s — %s checksums are identical. %s(%s)%s\n",
+                   C_GREEN, C_BOLD, C_RESET, algo_name(g_algo), C_DIM, stats, C_RESET);
             return 0;
         }
-        printf("%s%s✗ MISMATCH%s — SHA-256 checksums differ! %s(%s)%s\n",
-               C_RED, C_BOLD, C_RESET, C_DIM, stats, C_RESET);
+        printf("%s%s✗ MISMATCH%s — %s checksums differ! %s(%s)%s\n",
+               C_RED, C_BOLD, C_RESET, algo_name(g_algo), C_DIM, stats, C_RESET);
         return 1;
     }
 
@@ -3545,13 +4093,17 @@ static int run_file_mode(const char *source_path, const char *target_path,
     Progress prog;
     progress_start(&prog, total_bytes, same_file ? 1 : 2, false, quiet);
 
-    SingleHashJob j1 = { .path = source_path, .size = src_st.size, .prog = &prog, .err = OS_ERR_OK };
-    SingleHashJob j2 = { .path = copy_path,   .size = dst_st.size, .prog = &prog, .err = OS_ERR_OK };
+    int j2_jobs = (num_jobs > 1) ? (num_jobs / 2) : 1;
+    if (j2_jobs < 1) j2_jobs = 1;
+    int j1_jobs = same_file ? num_jobs : ((num_jobs - j2_jobs >= 1) ? (num_jobs - j2_jobs) : 1);
+
+    SingleHashJob j1 = { .path = source_path, .size = src_st.size, .algo = g_algo, .jobs = j1_jobs, .prog = &prog, .err = OS_ERR_OK };
+    SingleHashJob j2 = { .path = copy_path,   .size = dst_st.size, .algo = g_algo, .jobs = j2_jobs, .prog = &prog, .err = OS_ERR_OK };
 
     if (same_file) {
         run_single_hash_job(&j1);
         j2.err = j1.err;
-        memcpy(j2.hash, j1.hash, HASH_BIN_LEN);
+        memcpy(j2.hash, j1.hash, algo_bin_len(g_algo));
     } else {
 #if defined(_WIN32)
         uintptr_t h = _beginthreadex(NULL, 0, single_hash_thread, &j2, 0, NULL);
@@ -3590,21 +4142,21 @@ static int run_file_mode(const char *source_path, const char *target_path,
     }
 
     char h1[HASH_HEX_LEN + 1], h2[HASH_HEX_LEN + 1], stats[96];
-    bytes_to_hex(j1.hash, h1);
-    bytes_to_hex(j2.hash, h2);
+    bytes_to_hex_algo(g_algo, j1.hash, h1);
+    bytes_to_hex_algo(g_algo, j2.hash, h2);
     format_stats(a_u64_load(&prog.bytes_done), prog.elapsed, stats, sizeof(stats));
 
     printf("%sSource:%s %s  %s(%s)%s\n", C_BOLD, C_RESET, h1, C_DIM, source_path, C_RESET);
     printf("%sCopy:%s   %s  %s(%s)%s\n", C_BOLD, C_RESET, h2, C_DIM, copy_path, C_RESET);
 
     int exit_code;
-    if (memcmp(j1.hash, j2.hash, HASH_BIN_LEN) == 0) {
-        printf("%s%s✓ MATCH%s — SHA-256 checksums are identical. %s(%s)%s\n",
-               C_GREEN, C_BOLD, C_RESET, C_DIM, stats, C_RESET);
+    if (memcmp(j1.hash, j2.hash, algo_bin_len(g_algo)) == 0) {
+        printf("%s%s✓ MATCH%s — %s checksums are identical. %s(%s)%s\n",
+               C_GREEN, C_BOLD, C_RESET, algo_name(g_algo), C_DIM, stats, C_RESET);
         exit_code = 0;
     } else {
-        printf("%s%s✗ MISMATCH%s — SHA-256 checksums differ! %s(%s)%s\n",
-               C_RED, C_BOLD, C_RESET, C_DIM, stats, C_RESET);
+        printf("%s%s✗ MISMATCH%s — %s checksums differ! %s(%s)%s\n",
+               C_RED, C_BOLD, C_RESET, algo_name(g_algo), C_DIM, stats, C_RESET);
         exit_code = 1;
     }
 
@@ -3626,14 +4178,19 @@ static int run_generate_one(const char *target_path, bool ignore_junk, bool quie
     if (st.is_reg) {
         Progress prog;
         progress_start(&prog, st.size, 1, false, quiet);
-        size_t bsz = adaptive_buf_size(st.size);
-        uint8_t *buf = xmalloc(bsz);
-        Sha256Ctx ctx;
-        sha256_ctx_create(&ctx);
         uint8_t hash_bin[HASH_BIN_LEN];
-        os_err_t err = hash_file_at_with_ctx(-1, target_path, st.size, buf, bsz, &ctx, &prog, hash_bin);
-        sha256_ctx_destroy(&ctx);
-        free(buf);
+        os_err_t err;
+        if (g_algo == ALGO_BLAKE3 && num_jobs > 1 && st.size >= (1024ULL * 1024ULL)) {
+            err = hash_file_blake3_parallel(-1, target_path, target_path, num_jobs, &prog, hash_bin);
+        } else {
+            size_t bsz = adaptive_buf_size(st.size);
+            uint8_t *buf = xmalloc(bsz);
+            HashCtx ctx;
+            hash_ctx_create(&ctx, g_algo);
+            err = hash_file_at_with_ctx(-1, target_path, st.size, buf, bsz, &ctx, &prog, hash_bin);
+            hash_ctx_destroy(&ctx);
+            free(buf);
+        }
         progress_stop(&prog);
 
         if (err != OS_ERR_OK) {
@@ -3643,13 +4200,15 @@ static int run_generate_one(const char *target_path, bool ignore_junk, bool quie
         }
 
         char hash_hex[HASH_HEX_LEN + 1], stats[96];
-        bytes_to_hex(hash_bin, hash_hex);
+        bytes_to_hex_algo(g_algo, hash_bin, hash_hex);
         format_stats(a_u64_load(&prog.bytes_done), prog.elapsed, stats, sizeof(stats));
 
+        const char *ext = algo_ext(g_algo);
         size_t plen = strlen(target_path);
-        char *out_path = xmalloc(plen + 8);
+        size_t elen = strlen(ext);
+        char *out_path = xmalloc(plen + elen + 1);
         memcpy(out_path, target_path, plen);
-        memcpy(out_path + plen, ".sha256", 8);
+        memcpy(out_path + plen, ext, elen + 1);
 
         FILE *fp = utf8_fopen(out_path, "wb");
         if (!fp) {
@@ -3665,7 +4224,7 @@ static int run_generate_one(const char *target_path, bool ignore_junk, bool quie
             return 2;
         }
 
-        printf("%sSHA-256:%s %s  %s(%s)%s\n", C_BOLD, C_RESET, hash_hex, C_DIM, target_path, C_RESET);
+        printf("%s%s:%s %s  %s(%s)%s\n", C_BOLD, algo_name(g_algo), C_RESET, hash_hex, C_DIM, target_path, C_RESET);
         printf("%s%s✓ Saved:%s %s  %s(%s)%s\n", C_GREEN, C_BOLD, C_RESET, out_path, C_DIM, stats, C_RESET);
         free(out_path);
         return 0;
@@ -3711,7 +4270,7 @@ static int run_generate_one(const char *target_path, bool ignore_junk, bool quie
             return 2;
         }
 
-        char *out_path = join_path(target_path, "checksums.sha256");
+        char *out_path = join_path(target_path, algo_manifest_name(g_algo));
         FILE *fp = utf8_fopen(out_path, "wb");
         if (!fp) {
             fprintf(stderr, "%sError:%s Cannot write %s: %s\n",
@@ -3724,7 +4283,7 @@ static int run_generate_one(const char *target_path, bool ignore_junk, bool quie
         for (size_t i = 0; i < list.count; i++) {
             if (list.items[i].type == 'F') {
                 char hex[HASH_HEX_LEN + 1];
-                bytes_to_hex(list.items[i].hash, hex);
+                bytes_to_hex_algo(g_algo, list.items[i].hash, hex);
                 fprintf(fp, "%s  %s\n", hex, list.items[i].relpath);
             }
         }
@@ -3738,7 +4297,7 @@ static int run_generate_one(const char *target_path, bool ignore_junk, bool quie
         uint8_t folder_bin[HASH_BIN_LEN];
         char folder_hex[HASH_HEX_LEN + 1], stats[96];
         compute_manifest_hash(&list, folder_bin);
-        bytes_to_hex(folder_bin, folder_hex);
+        bytes_to_hex_algo(g_algo, folder_bin, folder_hex);
         format_stats(a_u64_load(&prog.bytes_done), prog.elapsed, stats, sizeof(stats));
 
         printf("%sFolder:%s  %s  %s(%s, %zu %s)%s\n",
@@ -3806,6 +4365,11 @@ static int run_check_manifest_mode(const char *manifest_path, bool quiet, int nu
         return 2;
     }
 
+    bool ext_detected = false;
+    if (!g_algo_explicit) {
+        ext_detected = detect_algo_from_manifest_ext(manifest_path, &g_algo);
+    }
+
     char *base_dir = path_dirname(manifest_path);
     CheckItem *items = NULL;
     size_t count = 0, cap = 0;
@@ -3830,11 +4394,21 @@ static int run_check_manifest_mode(const char *manifest_path, bool quiet, int nu
             line_len--;
         }
 
-        if (line_len < HASH_HEX_LEN + 3 ||
-            p[HASH_HEX_LEN] != ' ' ||
-            (p[HASH_HEX_LEN + 1] != ' ' && p[HASH_HEX_LEN + 1] != '*')) {
-            fprintf(stderr, "%sError:%s Invalid SHA-256 format in %s at line %zu\n",
-                    C_RED, C_RESET, manifest_path, line_no);
+        if (!g_algo_explicit && !ext_detected && count == 0) {
+            if (line_len >= 35 && p[32] == ' ' && (p[33] == ' ' || p[33] == '*') &&
+                is_valid_hex_prefix(p, 32)) {
+                g_algo = ALGO_XXH3;
+            }
+        }
+
+        size_t hex_len = algo_hex_len(g_algo);
+        size_t bin_len = algo_bin_len(g_algo);
+
+        if ((size_t)line_len < hex_len + 3 ||
+            p[hex_len] != ' ' ||
+            (p[hex_len + 1] != ' ' && p[hex_len + 1] != '*')) {
+            fprintf(stderr, "%sError:%s Invalid %s format in %s at line %zu\n",
+                    C_RED, C_RESET, algo_name(g_algo), manifest_path, line_no);
             free(line);
             fclose(fp);
             free(base_dir);
@@ -3847,9 +4421,9 @@ static int run_check_manifest_mode(const char *manifest_path, bool quiet, int nu
         }
 
         uint8_t exp[HASH_BIN_LEN];
-        if (!hex_to_bytes(p, exp)) {
-            fprintf(stderr, "%sError:%s Invalid SHA-256 hex in %s at line %zu\n",
-                    C_RED, C_RESET, manifest_path, line_no);
+        if (!hex_to_bytes_len(p, bin_len, exp)) {
+            fprintf(stderr, "%sError:%s Invalid %s hex in %s at line %zu\n",
+                    C_RED, C_RESET, algo_name(g_algo), manifest_path, line_no);
             free(line);
             fclose(fp);
             free(base_dir);
@@ -3861,7 +4435,7 @@ static int run_check_manifest_mode(const char *manifest_path, bool quiet, int nu
             return 2;
         }
 
-        const char *raw_path = p + HASH_HEX_LEN + 2;
+        const char *raw_path = p + hex_len + 2;
         char *disp_path;
         if (escaped) {
             size_t rlen = strlen(raw_path);
@@ -3946,11 +4520,12 @@ static int run_check_manifest_mode(const char *manifest_path, bool quiet, int nu
         return 2;
     }
 
+    size_t bin_len = algo_bin_len(g_algo);
     size_t mism_count = 0, miss_count = 0;
     for (size_t i = 0; i < count; i++) {
         if (items[i].missing) {
             miss_count++;
-        } else if (memcmp(items[i].entry.hash, items[i].expected, HASH_BIN_LEN) != 0) {
+        } else if (memcmp(items[i].entry.hash, items[i].expected, bin_len) != 0) {
             mism_count++;
         }
     }
@@ -3962,10 +4537,10 @@ static int run_check_manifest_mode(const char *manifest_path, bool quiet, int nu
     if (mism_count == 0 && miss_count == 0) {
         if (count == 1) {
             char hex[HASH_HEX_LEN + 1];
-            bytes_to_hex(items[0].entry.hash, hex);
-            printf("%sSHA-256:%s %s  %s(%s)%s\n", C_BOLD, C_RESET, hex, C_DIM, items[0].entry.relpath, C_RESET);
-            printf("%s%s✓ MATCH%s — SHA-256 checksum matches %s. %s(%s)%s\n",
-                   C_GREEN, C_BOLD, C_RESET, manifest_path, C_DIM, stats, C_RESET);
+            bytes_to_hex_algo(g_algo, items[0].entry.hash, hex);
+            printf("%s%s:%s %s  %s(%s)%s\n", C_BOLD, algo_name(g_algo), C_RESET, hex, C_DIM, items[0].entry.relpath, C_RESET);
+            printf("%s%s✓ MATCH%s — %s checksum matches %s. %s(%s)%s\n",
+                   C_GREEN, C_BOLD, C_RESET, algo_name(g_algo), manifest_path, C_DIM, stats, C_RESET);
         } else {
             printf("%s%s✓ MATCH%s — All %zu %s match %s. %s(%s)%s\n",
                    C_GREEN, C_BOLD, C_RESET, count, file_word(count), manifest_path, C_DIM, stats, C_RESET);
@@ -3975,10 +4550,10 @@ static int run_check_manifest_mode(const char *manifest_path, bool quiet, int nu
         if (mism_count > 0) {
             printf("%s%sMismatched (%zu):%s\n", C_BOLD, C_RED, mism_count, C_RESET);
             for (size_t i = 0; i < count; i++) {
-                if (!items[i].missing && memcmp(items[i].entry.hash, items[i].expected, HASH_BIN_LEN) != 0) {
+                if (!items[i].missing && memcmp(items[i].entry.hash, items[i].expected, bin_len) != 0) {
                     char exp_hex[HASH_HEX_LEN + 1], act_hex[HASH_HEX_LEN + 1];
-                    bytes_to_hex(items[i].expected, exp_hex);
-                    bytes_to_hex(items[i].entry.hash, act_hex);
+                    bytes_to_hex_algo(g_algo, items[i].expected, exp_hex);
+                    bytes_to_hex_algo(g_algo, items[i].entry.hash, act_hex);
                     printf("  %s✗%s %s\n", C_RED, C_RESET, items[i].entry.relpath);
                     printf("    %sexpected:%s %s\n", C_DIM, C_RESET, exp_hex);
                     printf("    %sactual:%s   %s\n", C_DIM, C_RESET, act_hex);
@@ -4597,14 +5172,14 @@ static int run_update_mode(void) {
     char delim = sha_text[HASH_HEX_LEN];
     free(sha_text);
 
-    if (!is_sha256_hex(sha_prefix) ||
+    if (!is_valid_hex_len(sha_prefix, 64) ||
         (delim != '\0' && delim != ' ' && delim != '\t' && delim != '\r' && delim != '\n')) {
         fprintf(stderr, "%sError:%s Malformed SHA-256 checksum in %s\n", C_RED, C_RESET, sha_url);
         free(exe_path);
         return 2;
     }
     char expected_hex[HASH_HEX_LEN + 1];
-    lowercase_hex(sha_prefix, expected_hex);
+    lowercase_hex_len(sha_prefix, 64, expected_hex);
 
     size_t exe_len = strlen(exe_path);
     char *tmp_path = xmalloc(exe_len + 5);
@@ -4620,11 +5195,11 @@ static int run_update_mode(void) {
     }
 
     uint8_t *buf = xmalloc(READ_BUF_SIZE);
-    Sha256Ctx ctx;
-    sha256_ctx_create(&ctx);
+    HashCtx ctx;
+    hash_ctx_create(&ctx, ALGO_SHA256);
     uint8_t actual_bin[HASH_BIN_LEN];
     os_err_t herr = hash_file_with_ctx(tmp_path, 0, buf, &ctx, NULL, actual_bin);
-    sha256_ctx_destroy(&ctx);
+    hash_ctx_destroy(&ctx);
     free(buf);
     if (herr != OS_ERR_OK) {
         char ebuf[256];
@@ -4637,7 +5212,7 @@ static int run_update_mode(void) {
     }
 
     char actual_hex[HASH_HEX_LEN + 1];
-    bytes_to_hex(actual_bin, actual_hex);
+    bytes_to_hex_algo(ALGO_SHA256, actual_bin, actual_hex);
     if (strcmp(actual_hex, expected_hex) != 0) {
         fprintf(stderr, "%sError:%s SHA-256 verification failed for downloaded binary!\n"
                         "  expected: %s\n  actual:   %s\n",
@@ -4782,6 +5357,28 @@ int main(int argc, char **argv) {
                 full_hash = true;
             } else if (strcmp(arg, "-q") == 0 || strcmp(arg, "--quiet") == 0) {
                 quiet = true;
+            } else if (strcmp(arg, "-H") == 0 || strcmp(arg, "--algo") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "%sError:%s %s requires an algorithm (sha256, blake3, or xxh3)\n",
+                            C_RED, C_RESET, arg);
+                    exit_code = 2;
+                    goto cleanup;
+                }
+                if (!parse_algo_name(argv[++i], &g_algo)) {
+                    fprintf(stderr, "%sError:%s Unknown algorithm: %s (choose sha256, blake3, or xxh3)\n",
+                            C_RED, C_RESET, argv[i]);
+                    exit_code = 2;
+                    goto cleanup;
+                }
+                g_algo_explicit = true;
+            } else if (strncmp(arg, "--algo=", 7) == 0) {
+                if (!parse_algo_name(arg + 7, &g_algo)) {
+                    fprintf(stderr, "%sError:%s Unknown algorithm: %s (choose sha256, blake3, or xxh3)\n",
+                            C_RED, C_RESET, arg + 7);
+                    exit_code = 2;
+                    goto cleanup;
+                }
+                g_algo_explicit = true;
             } else if (strcmp(arg, "-j") == 0 || strcmp(arg, "--jobs") == 0) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "%sError:%s %s requires a number\n", C_RED, C_RESET, arg);
@@ -4874,7 +5471,7 @@ int main(int argc, char **argv) {
     if (src_st.is_dir) {
         exit_code = run_folder_mode(pos[0], pos[1], ignore_junk, full_hash, quiet, num_jobs);
     } else {
-        exit_code = run_file_mode(pos[0], pos[1], full_hash, quiet);
+        exit_code = run_file_mode(pos[0], pos[1], full_hash, quiet, num_jobs);
     }
 
 cleanup:
