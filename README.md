@@ -96,11 +96,11 @@ Download pre-built binaries for macOS (Universal), Windows (x64 & ARM64), and Li
 
 ### macOS GUI (`.dmg`)
 
-Prefer a point-and-click, drag-and-drop macOS app over the terminal? Build the universal (`arm64` + `x86_64`) **CheckFile ULTRA PRO MAX** `.app` and `.dmg` installer:
+Prefer a native drag-and-drop macOS app over the terminal? Build the minimal universal (`arm64` + `x86_64`) **`CheckFile.app`** and `.dmg` installer:
 
 ```bash
 ./gui/build_dmg.sh
-# Outputs: gui/dist/CheckFile-ULTRA-PRO-MAX-v1.3.0.dmg
+# Outputs: gui/dist/CheckFile-v1.3.0.dmg
 ```
 
 ### Updating

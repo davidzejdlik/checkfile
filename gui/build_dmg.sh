@@ -7,15 +7,15 @@ VERSION="1.3.0"
 
 BUILD_DIR="$GUI_DIR/build"
 DIST_DIR="$GUI_DIR/dist"
-APP_NAME="CheckFile ULTRA PRO MAX.app"
+APP_NAME="CheckFile.app"
 APP_DIR="$BUILD_DIR/$APP_NAME"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RES_DIR="$CONTENTS_DIR/Resources"
 STAGE_DIR="$BUILD_DIR/dmg_stage"
-DMG_PATH="$DIST_DIR/CheckFile-ULTRA-PRO-MAX-v${VERSION}.dmg"
+DMG_PATH="$DIST_DIR/CheckFile-v${VERSION}.dmg"
 
-rm -rf "$BUILD_DIR" "$DMG_PATH"
+rm -rf "$BUILD_DIR" "$DMG_PATH" "$DIST_DIR"/CheckFile-ULTRA-PRO-MAX-*.dmg
 mkdir -p "$MACOS_DIR" "$RES_DIR" "$DIST_DIR" "$STAGE_DIR"
 
 echo "1/6 Building universal v${VERSION} checkfile CLI core..."
@@ -24,27 +24,26 @@ make -C "$ROOT_DIR" universal
 cp "$ROOT_DIR/checkfile" "$RES_DIR/checkfile"
 chmod 755 "$RES_DIR/checkfile"
 
-echo "2/6 Generating obnoxious neon mascot app icon..."
+echo "2/6 Generating native macOS app icon..."
 swift "$GUI_DIR/make_icon.swift" "$ROOT_DIR/assets/banner.png" "$BUILD_DIR/AppIcon.iconset"
 iconutil -c icns "$BUILD_DIR/AppIcon.iconset" -o "$RES_DIR/AppIcon.icns"
-cp "$ROOT_DIR/assets/banner.png" "$RES_DIR/mascot.png"
 
-echo "3/6 Compiling universal SwiftUI GUI (arm64 + x86_64)..."
+echo "3/6 Compiling universal SwiftUI app (arm64 + x86_64)..."
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
   export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
 fi
 
 xcrun swiftc -O -parse-as-library -swift-version 5 -target arm64-apple-macos13.0 \
   -framework SwiftUI -framework AppKit \
-  "$GUI_DIR/CheckFileGUI.swift" -o "$BUILD_DIR/CheckFileGUI-arm64"
+  "$GUI_DIR/CheckFileGUI.swift" -o "$BUILD_DIR/CheckFile-arm64"
 
 xcrun swiftc -O -parse-as-library -swift-version 5 -target x86_64-apple-macos13.0 \
   -framework SwiftUI -framework AppKit \
-  "$GUI_DIR/CheckFileGUI.swift" -o "$BUILD_DIR/CheckFileGUI-x86_64"
+  "$GUI_DIR/CheckFileGUI.swift" -o "$BUILD_DIR/CheckFile-x86_64"
 
-lipo -create -output "$MACOS_DIR/CheckFileGUI" \
-  "$BUILD_DIR/CheckFileGUI-arm64" "$BUILD_DIR/CheckFileGUI-x86_64"
-chmod 755 "$MACOS_DIR/CheckFileGUI"
+lipo -create -output "$MACOS_DIR/CheckFile" \
+  "$BUILD_DIR/CheckFile-arm64" "$BUILD_DIR/CheckFile-x86_64"
+chmod 755 "$MACOS_DIR/CheckFile"
 
 echo "4/6 Writing Info.plist..."
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
@@ -55,9 +54,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>CheckFile ULTRA PRO MAX</string>
+  <string>CheckFile</string>
   <key>CFBundleExecutable</key>
-  <string>CheckFileGUI</string>
+  <string>CheckFile</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
@@ -65,7 +64,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>CheckFile ULTRA PRO MAX</string>
+  <string>CheckFile</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -86,23 +85,21 @@ codesign --force --deep --sign - "$APP_DIR"
 echo "6/6 Creating compressed DMG..."
 cp -R "$APP_DIR" "$STAGE_DIR/$APP_NAME"
 ln -s /Applications "$STAGE_DIR/Applications"
-cat > "$STAGE_DIR/READ_ME_CLI_HATER.txt" <<'EOF'
-✨ Welcome to CheckFile ULTRA PRO MAX 3000™ (v1.3.0) ✨
+cat > "$STAGE_DIR/README.txt" <<EOF
+CheckFile v${VERSION} for macOS (Apple Silicon + Intel)
 
-No terminal, no bash prompts, zero typing required!
+Install:
+  Drag CheckFile.app into Applications.
 
-HOW TO INSTALL:
-1. Drag "CheckFile ULTRA PRO MAX.app" into the "Applications" folder right next to it.
-2. First launch note (if macOS Gatekeeper complains about an unsigned developer):
-   Right-click (or Control-click) "CheckFile ULTRA PRO MAX.app" -> click "Open" -> click "Open" again.
-   (Or run: xattr -cr "/Applications/CheckFile ULTRA PRO MAX.app")
+First launch (unsigned developer build):
+  Right-click CheckFile.app -> Open -> Open
+  (or run: xattr -cr /Applications/CheckFile.app)
 
-Under the hood, it runs the universal ARMv8/x86_64 checkfile v1.3.0 C engine with
-SHA-256, multi-core BLAKE3, and ludicrous-speed XXH3-128!
+Supports SHA-256, BLAKE3, and XXH3-128 checksums.
 EOF
 
 hdiutil create \
-  -volname "CheckFile ULTRA PRO MAX" \
+  -volname "CheckFile" \
   -srcfolder "$STAGE_DIR" \
   -ov \
   -format UDZO \
