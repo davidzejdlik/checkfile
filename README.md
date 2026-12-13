@@ -55,16 +55,18 @@ Copy:   ba9654a37c60a79bb15c6938808d12e89b787a793c74264d01951ef64a3b9778  (/Volu
 | 1 × 512 MB `-g` single file | `271.5 ms` (**1.98 GB/s**) | `78.4 ms` (**6.85 GB/s**) | **`75.5 ms` (`7.11 GB/s`)** |
 | 2,000 small files (4 KB × 2) | **`40.9 ms`** (syscall bound) | `41.6 ms` | `44.3 ms` |
 
-### Windows 11 (AMD Ryzen 7 9800X3D, 8 cores / 16 threads, 31.2 GB RAM)
+### Windows 11 (AMD Ryzen 7 9800X3D, 8 cores / 16 threads — v1.3.0 warm-cache median of 5 runs)
 
-Verified directly on Windows 11 Home (Build 26300, 64-bit) with all 23 tests in [`tests/test.ps1`](tests/test.ps1) passing (`Passed: 23, Failed: 0`):
+Verified directly on Windows 11 with `checkfile 1.3.0` (`Passed: 26, Failed: 0` in [`tests/test.ps1`](tests/test.ps1)):
 
-| Workload | PowerShell `Get-FileHash` | `checkfile.exe` | Speedup |
+| Workload | `sha256` (SHA-NI) | `blake3` (AVX-512 + multi-core) | `xxh3` (XXH3-128 AVX-512) |
 | --- | ---: | ---: | ---: |
-| 2,000 small files across 2 folders | `1.774s` | **`0.031s`** (`16 ms` hash) | **~57× faster** |
-| 8 × 64 MB files across 2 folders (1 GB read) | `0.947s` | **`0.075s`** (**21.40 GB/s**) | **~12.6× faster** |
-| Two 256 MB identical files (512 MB read) | `0.464s` | **`0.148s`** (**3.74 GB/s**) | **~3.1× faster** |
-| Two 256 MB files differing by 1 byte | `0.460s` | **`0.008s`** (size shortcut) | **~57× faster** |
+| 16 × 64 MB folder compare (2 GB) | `96.7 ms` (**22.21 GB/s**) | `64.0 ms` (**33.55 GB/s**) | **`59.4 ms` (`36.16 GB/s`)** |
+| 2 × 256 MB file compare (512 MB) | `143.1 ms` (**3.75 GB/s**) | **`27.3 ms` (`19.65 GB/s`)** | `51.3 ms` (**10.46 GB/s**) |
+| 1 × 512 MB `-g` single file | `272.9 ms` (**1.97 GB/s**) | **`32.1 ms` (`16.74 GB/s`)** | `84.5 ms` (**6.36 GB/s**) |
+| 2,000 small files (4 KB × 2) | `21.9 ms` | `21.3 ms` | **`20.9 ms`** |
+
+*(Baseline comparison vs built-in PowerShell `Get-FileHash` on the same PC: `0.947s` for 1 GB folder read, `1.774s` for 2,000 small files — **15×–85× speedup** depending on workload and algorithm.)*
 
 > **Tip for external USB drives / HDDs:** `checkfile` defaults to all CPU cores (`-j 8` etc.), which saturates NVMe SSDs. When verifying against a slower external USB SSD or spinning drive, passing `-j 2` can reduce head/bus contention.
 
